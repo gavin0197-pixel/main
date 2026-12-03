@@ -37,3 +37,5 @@ python -m barcode_scanner
   정확한 종류가 필요하면 설정 바코드로 AIM ID/Code ID 접두어 전송을 켜야 합니다.
 - Caps Lock이 켜져 있으면 대소문자가 뒤집혀 들어올 수 있습니다.
 - 실제 UV-7200 장비로는 아직 검증하지 않았습니다.
+
+EXE 빌드·다운로드 방법은 [barcode-scanner-build.md](barcode-scanner-build.md).

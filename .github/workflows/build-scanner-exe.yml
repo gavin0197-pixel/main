@@ -1,0 +1,59 @@
+name: Build Barcode Scanner EXE
+
+# barcode_scanner 관련 파일이 바뀐 푸시마다 Windows EXE 를 빌드해 Actions 아티팩트로 올립니다.
+# (PPT 매크로 생성기의 릴리스 v<버전> 과 섞이지 않도록 Release 는 만들지 않음)
+on:
+  push:
+    paths:
+      - "barcode_scanner/**"
+      - "run_scanner.py"
+      - "build_scanner_exe.py"
+      - "tests/test_barcode_core.py"
+      - ".github/workflows/build-scanner-exe.yml"
+  workflow_dispatch:
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: python -m pip install --upgrade pip pyinstaller pytest pyserial
+
+      - name: Test
+        run: python -m pytest -q tests/test_barcode_core.py
+
+      - name: Version
+        id: ver
+        run: echo "version=$(python -c 'import barcode_scanner as b; print(b.__version__)')" >> "$GITHUB_OUTPUT"
+
+      - name: Build EXE
+        run: python build_scanner_exe.py
+
+      - name: Smoke test (EXE starts and stays up)
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem dist\Barcode_Scan_Checker_*.exe | Select-Object -First 1
+          $p = Start-Process -FilePath $exe.FullName -PassThru
+          Start-Sleep -Seconds 10
+          if ($p.HasExited) { Write-Error "EXE exited early (code $($p.ExitCode))"; exit 1 }
+          Stop-Process -Id $p.Id -Force
+          Write-Host "OK: $($exe.Name) $([math]::Round($exe.Length/1MB,1)) MB"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Barcode_Scan_Checker_v${{ steps.ver.outputs.version }}
+          path: dist/Barcode_Scan_Checker_*.exe
+          if-no-files-found: error

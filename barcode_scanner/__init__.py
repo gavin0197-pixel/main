@@ -5,3 +5,4 @@ SCANNER_MODEL = "UniqVision UV-7200"
 
 # 버전은 이 한 곳에서만 관리합니다.  형식: 주.부.수
 __version__ = "0.1.0"
+APP_NAME_ASCII = "Barcode_Scan_Checker"
