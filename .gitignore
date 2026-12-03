@@ -4,3 +4,7 @@ __pycache__/
 build/
 dist/
 *.spec
+
+# 바코드 스캔 확인기 실행 시 생기는 데이터 파일
+/parts.csv
+/scanner_settings.json
