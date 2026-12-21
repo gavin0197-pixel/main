@@ -235,3 +235,13 @@ def test_manual_time_offset(staggered, tmp_path):
     rows = _rows(out)
     assert float(rows[0][0]) == 0 and float(rows[0][1]) == pytest.approx(5)
     assert float(rows[-1][0]) == pytest.approx(1)
+
+
+def test_pick_axis_respects_axis_count():
+    others = {"a": ("V", 1), "b": ("rpm", 2)}
+    assert core.pick_axis("V", others, 5) == 1           # 같은 단위 → 같은 축
+    assert core.pick_axis("bar", others, 5) == 3         # 빈 축
+    assert core.pick_axis("bar", others, 2) == 2         # 2개만 쓰면 마지막 축
+    full = {str(i): (f"u{i}", i) for i in range(1, 6)}
+    assert core.pick_axis("new", full, 5) == 5
+    assert core.MAX_Y_AXES == 5

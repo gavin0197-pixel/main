@@ -245,20 +245,22 @@ def envelope(t: np.ndarray, y: np.ndarray, max_points: int = 4000) -> tuple[np.n
     return out_t, out_y
 
 
-MAX_Y_AXES = 3
+MAX_Y_AXES = 5
+DEFAULT_Y_AXES = 3
 
 
-def pick_axis(unit: str, others: dict[str, tuple[str, int]]) -> int:
+def pick_axis(unit: str, others: dict[str, tuple[str, int]], n_axes: int = MAX_Y_AXES) -> int:
     """미리보기 Y축 자동 배정: 같은 단위가 이미 있으면 그 축, 없으면 안 쓰는 축, 다 쓰면 마지막 축.
-    others: {채널 키: (단위, 축 번호)}"""
+    others: {채널 키: (단위, 축 번호)}, n_axes: 사용할 Y축 개수"""
+    n_axes = max(1, min(MAX_Y_AXES, n_axes))
     for u, a in others.values():
-        if u == unit:
+        if u == unit and a <= n_axes:
             return a
     used = {a for _, a in others.values()}
-    for a in range(1, MAX_Y_AXES + 1):
+    for a in range(1, n_axes + 1):
         if a not in used:
             return a
-    return MAX_Y_AXES
+    return n_axes
 
 
 def time_grid(t_start: float, t_end: float, rate: float) -> np.ndarray:

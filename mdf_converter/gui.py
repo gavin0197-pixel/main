@@ -21,7 +21,9 @@ from . import APP_NAME, __version__, core  # noqa: E402
 CHECK_ON, CHECK_OFF = "☑", "☐"
 PLOT_SPLIT = "Y축별로 위아래로 나누기"
 PLOT_OVERLAY = "한 그래프에 겹치기 (Y축 왼쪽·오른쪽)"
-AXIS_COLORS = ("#1f4e9c", "#b03a2e", "#1e7b34")
+AXIS_COLORS = ("#1f4e9c", "#b03a2e", "#1e7b34", "#7d3c98", "#b9770e")
+# 겹쳐 그리기에서 Y2~Y5 축 위치: (쪽, 그래프 가장자리에서 떨어진 정도)
+OVERLAY_SPINES = {2: ("right", 1.0), 3: ("left", -0.16), 4: ("right", 1.16), 5: ("left", -0.32)}
 
 
 def _setup_fonts() -> None:
@@ -182,10 +184,13 @@ class MdfToCsvTab(ttk.Frame):
         brow2 = ttk.Frame(left)
         brow2.pack(fill="x", pady=(4, 0))
         ttk.Label(brow2, text="선택 행 Y축:").pack(side="left")
+        self.axis_btns = []
         for a in range(1, core.MAX_Y_AXES + 1):
-            ttk.Button(brow2, text=f"Y{a}", width=4, command=lambda a=a: self.set_selected_axis(a)).pack(side="left", padx=1)
+            b = ttk.Button(brow2, text=f"Y{a}", width=4, command=lambda a=a: self.set_selected_axis(a))
+            b.pack(side="left", padx=1)
+            self.axis_btns.append(b)
         ttk.Label(left, text="체크 칸을 클릭하면 켜고 끕니다. 머리글(추출/미리보기)을 누르면 보이는 채널 전체를 켜고 끕니다. "
-                             "Y축 칸을 누르면 Y1→Y2→Y3 (처음엔 단위가 같은 채널끼리 같은 축).",
+                             "Y축 칸을 누르면 Y1→Y2→… 순서로 바뀝니다 (처음엔 단위가 같은 채널끼리 같은 축).",
                   foreground="#666", wraplength=520).pack(fill="x", pady=(4, 0))
 
         # 오른쪽: 그래프
@@ -199,6 +204,11 @@ class MdfToCsvTab(ttk.Frame):
                           values=[PLOT_SPLIT, PLOT_OVERLAY])
         cb.pack(side="left", padx=4)
         cb.bind("<<ComboboxSelected>>", lambda e: self._draw())
+        ttk.Label(prow, text="Y축 개수:").pack(side="left", padx=(8, 2))
+        self.n_axes_var = tk.IntVar(value=core.DEFAULT_Y_AXES)
+        sp = ttk.Spinbox(prow, from_=1, to=core.MAX_Y_AXES, width=3, textvariable=self.n_axes_var,
+                         state="readonly", command=self.set_n_axes)
+        sp.pack(side="left")
         self.plot_msg = tk.StringVar()
         ttk.Label(prow, textvariable=self.plot_msg, foreground="#666").pack(side="left", padx=8)
         self.fig = Figure(figsize=(6, 4), dpi=96)
@@ -212,26 +222,29 @@ class MdfToCsvTab(ttk.Frame):
         tb.pack(side="bottom", fill="x", before=self.canvas.get_tk_widget())
         self.ylim_vars: list[tuple[tk.StringVar, tk.StringVar]] = []
         self.yname_vars: list[tk.StringVar] = []
+        # Y축 범위 칸: 두 개씩 나란히 (5개여도 그래프가 작아지지 않게)
+        self.ylim_rows = []
         for a in range(core.MAX_Y_AXES):
-            row = ttk.Frame(yf)
-            row.pack(fill="x")
-            ttk.Label(row, text=f"Y{a + 1} 범위:", foreground=AXIS_COLORS[a]).pack(side="left")
+            cell = ttk.Frame(yf)
+            self.ylim_rows.append(cell)
+            ttk.Label(cell, text=f"Y{a + 1}:", foreground=AXIS_COLORS[a], width=3).pack(side="left")
             lo, hi = tk.StringVar(), tk.StringVar()
             for var, w in ((lo, "최소"), (hi, "최대")):
-                e = ttk.Entry(row, textvariable=var, width=9)
-                e.pack(side="left", padx=2)
+                e = ttk.Entry(cell, textvariable=var, width=8)
+                e.pack(side="left", padx=1)
                 e.bind("<Return>", lambda ev: self._draw())
                 e.bind("<FocusOut>", lambda ev: self._draw())
                 if w == "최소":
-                    ttk.Label(row, text="~").pack(side="left")
-            ttk.Button(row, text="자동", width=5,
-                       command=lambda lo=lo, hi=hi: (lo.set(""), hi.set(""), self._draw())).pack(side="left", padx=2)
-            nv = tk.StringVar()
-            ttk.Label(row, textvariable=nv, foreground="#666").pack(side="left", padx=4)
+                    ttk.Label(cell, text="~").pack(side="left")
+            ttk.Button(cell, text="자동", width=4,
+                       command=lambda lo=lo, hi=hi: (lo.set(""), hi.set(""), self._draw())).pack(side="left", padx=(2, 14))
             self.ylim_vars.append((lo, hi))
-            self.yname_vars.append(nv)
-        ttk.Button(yf, text="현재 그래프의 Y 범위 채우기", command=self.ylim_from_plot).pack(anchor="w", pady=(2, 0))
+            self.yname_vars.append(tk.StringVar())
+        # 확대한 범위를 칸에 채우는 버튼은 그래프 툴바 오른쪽에
+        self.ylim_fill_btn = ttk.Button(tb, text="현재 Y 범위를 칸에 채우기", command=self.ylim_from_plot)
+        self.ylim_fill_btn.pack(side="right", padx=4)
         self._axes_by_no: dict[int, object] = {}
+        self._show_axis_controls()
         self.redraw()
 
         # 아래: 옵션
@@ -422,7 +435,7 @@ class MdfToCsvTab(ttk.Frame):
         if col == "#3":  # Y축 칸: Y1 → Y2 → Y3 → Y1 (미리보기 중인 채널만)
             if not self.preview[iid]:
                 return "break"
-            self.yaxis[iid] = self.yaxis.get(iid, 1) % core.MAX_Y_AXES + 1
+            self.yaxis[iid] = self.yaxis.get(iid, 1) % self.n_axes() + 1
             self._refresh_rows([iid])
             self._draw()
             return "break"
@@ -473,8 +486,35 @@ class MdfToCsvTab(ttk.Frame):
                 continue
             others = {k: self.yaxis[k] for k, v in self.preview.items() if v and k != iid and k in self.yaxis}
             self.yaxis[iid] = core.pick_axis(self.by_iid[iid].unit,
-                                             {k: (self.by_iid[k].unit, a) for k, a in others.items()})
+                                             {k: (self.by_iid[k].unit, a) for k, a in others.items()},
+                                             self.n_axes())
 
+    def n_axes(self) -> int:
+        try:
+            return max(1, min(core.MAX_Y_AXES, int(self.n_axes_var.get())))
+        except (tk.TclError, ValueError):
+            return core.DEFAULT_Y_AXES
+
+    def _show_axis_controls(self) -> None:
+        """사용할 Y축 개수만큼만 버튼·범위 칸을 보이기 (범위 칸은 한 줄에 두 개)."""
+        n = self.n_axes()
+        for a, (btn, cell) in enumerate(zip(self.axis_btns, self.ylim_rows), start=1):
+            if a <= n:
+                btn.pack(side="left", padx=1)
+                cell.grid(row=(a - 1) // 2, column=(a - 1) % 2, sticky="w")
+            else:
+                btn.pack_forget()
+                cell.grid_remove()
+
+    def set_n_axes(self) -> None:
+        """Y축 개수를 줄이면 넘치는 축의 채널은 마지막 축으로 옮김."""
+        n = self.n_axes()
+        moved = [k for k, a in self.yaxis.items() if a > n]
+        for k in moved:
+            self.yaxis[k] = n
+        self._show_axis_controls()
+        self._refresh_rows(moved)
+        self._draw()
     def set_selected_axis(self, axis: int) -> None:
         sel = [i for i in self.tree.selection() if self.preview.get(i)]
         for i in sel:
@@ -701,10 +741,15 @@ class MdfToCsvTab(ttk.Frame):
         if overlay:
             host = self.fig.add_subplot(111)
             self._axes_by_no[nos[0]] = host
-            for n, no in enumerate(nos[1:], start=1):
+            for n, no in enumerate(nos[1:], start=2):
                 tw = host.twinx()
-                if n == 2:  # 세 번째 축은 오른쪽으로 조금 떨어뜨림
-                    tw.spines["right"].set_position(("axes", 1.12))
+                side, pos = OVERLAY_SPINES[n]
+                if side == "left":  # 왼쪽에 추가 축: 눈금·이름을 왼쪽으로
+                    tw.yaxis.set_ticks_position("left")
+                    tw.yaxis.set_label_position("left")
+                    tw.spines["left"].set_visible(True)
+                    tw.spines["right"].set_visible(False)
+                tw.spines[side].set_position(("axes", pos))
                 self._axes_by_no[no] = tw
             x_axes = [host]
         else:
