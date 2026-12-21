@@ -28,18 +28,29 @@ def _font(px: int) -> ImageFont.ImageFont:
     return ImageFont.load_default(px)
 
 
-def load_base(path: Path) -> Image.Image:
+def load_frames(path: Path) -> dict[int, Image.Image]:
+    """크기별 원본 그림. .ico 는 안에 든 크기들을 그대로 써서 작은 크기도 원래 모양 유지."""
     im = Image.open(path)
+    frames: dict[int, Image.Image] = {}
     if getattr(im, "format", "") == "ICO":
-        # .ico 안의 가장 큰 그림 사용
-        sizes = sorted(im.info.get("sizes", [im.size]))
-        im.size = sizes[-1]
-        im.load()
-    return im.convert("RGBA")
+        for sz in sorted(im.info.get("sizes", [im.size])):
+            im.size = sz
+            im.load()
+            frames[sz[0]] = im.convert("RGBA").copy()
+    else:
+        frames[max(im.size)] = im.convert("RGBA")
+    return frames
+
+
+def base_for(frames: dict[int, Image.Image], size: int) -> Image.Image:
+    if size in frames:
+        return frames[size].resize((size, size), Image.LANCZOS)
+    big = frames[max(frames)]
+    return big.resize((size, size), Image.LANCZOS)
 
 
 def badge(base: Image.Image, size: int, text: str) -> Image.Image:
-    im = base.resize((size, size), Image.LANCZOS)
+    im = base.copy()
     if size < 48:
         return im
     d = ImageDraw.Draw(im)
@@ -69,9 +80,9 @@ def main() -> None:
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     text = sys.argv[2] if len(sys.argv) > 2 else "MDF to CSV"
-    base = load_base(Path(sys.argv[1]))
+    frames = load_frames(Path(sys.argv[1]))
     OUT.mkdir(parents=True, exist_ok=True)
-    imgs = [badge(base, s, text) for s in SIZES]
+    imgs = [badge(base_for(frames, s), s, text) for s in SIZES]
     imgs[-1].save(OUT / "icon.ico", sizes=[(s, s) for s in SIZES], append_images=imgs[:-1])
     imgs[-1].save(OUT / "icon.png")
     print(f"Done: {OUT / 'icon.ico'}, {OUT / 'icon.png'}")
