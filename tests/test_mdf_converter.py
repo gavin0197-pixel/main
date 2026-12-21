@@ -1,0 +1,155 @@
+import re
+from pathlib import Path
+
+import pytest
+
+np = pytest.importorskip("numpy")
+pytest.importorskip("pandas")
+asammdf = pytest.importorskip("asammdf")
+
+from mdf_converter import __version__, core  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_mdf_changelog_has_current_version_on_top():
+    text = (ROOT / "mdf_converter" / "CHANGELOG.md").read_text(encoding="utf-8")
+    first = re.search(r"^## \[([^\]]+)\]", text, re.M)
+    assert re.fullmatch(r"\d+\.\d+\.\d+", __version__)
+    assert first and first.group(1) == __version__
+
+
+@pytest.fixture
+def mf4(tmp_path):
+    from asammdf import MDF, Signal
+
+    t = np.arange(0, 10, 0.001)
+    t2 = np.arange(0, 10, 0.1)
+    m = MDF()
+    m.append([Signal(np.sin(t), t, name="a", unit="V"), Signal((t * 10).astype(np.int32), t, name="cnt")])
+    m.append([Signal(t2 * 2, t2, name="a", unit="km/h")])
+    p = tmp_path / "x.mf4"
+    m.save(p, overwrite=True)
+    m.close()
+    mdf = core.open_mdf(p)
+    yield mdf, core.scan_mdf(mdf, p)
+    mdf.close()
+
+
+def test_scan(mf4):
+    _, info = mf4
+    assert [(c.name, c.group, c.unit, c.samples) for c in info.channels] == [
+        ("a", 0, "V", 10000), ("cnt", 0, "", 10000), ("a", 1, "km/h", 100)]
+    assert info.channels[0].rate == pytest.approx(1000)
+    assert info.t_start == 0 and info.t_end == pytest.approx(9.999)
+
+
+def test_export_resampled_range(mf4, tmp_path):
+    mdf, info = mf4
+    out = tmp_path / "o.csv"
+    r = core.export_csv(mdf, info.channels, out, core.CsvOptions(t_start=2, t_end=3, rate=20))
+    lines = out.read_text(encoding="utf-8-sig").splitlines()
+    assert r.rows == 21 == len(lines) - 1
+    assert lines[0] == "time [s],a (그룹0) [V],cnt,a (그룹1) [km/h]"
+    t, a, cnt, a2 = (float(x) for x in lines[1].split(","))
+    assert (t, cnt, a2) == (2.0, 20.0, 4.0) and a == pytest.approx(np.sin(2))
+    assert lines[-1].startswith("3,")
+    # 정수 채널은 직전 값 유지(보간 안 함)
+    assert all(float(ln.split(",")[2]).is_integer() for ln in lines[1:])
+    assert core.estimate_rows(info.channels, 2, 3, 20) == 21
+
+
+def test_export_original_rate_and_time_from_zero(mf4, tmp_path):
+    mdf, info = mf4
+    out = tmp_path / "o.csv"
+    r = core.export_csv(mdf, info.channels[:2], out,
+                        core.CsvOptions(t_start=1, t_end=1.5, time_from_zero=True, header=core.HEADER_UNIT_ROW))
+    lines = out.read_text(encoding="utf-8-sig").splitlines()
+    assert lines[0] == "time,a,cnt" and lines[1] == "s,V,"
+    assert lines[2].startswith("0,")
+    assert r.rows == 501 and not r.notes
+
+
+def test_roundtrip_csv_autodetect(mf4, tmp_path):
+    mdf, info = mf4
+    out = tmp_path / "o.csv"
+    core.export_csv(mdf, info.channels, out, core.CsvOptions(
+        t_start=2, t_end=2.5, rate=100, header=core.HEADER_UNIT_ROW, delimiter=";", decimal=","))
+    fmt = core.detect_format(out)
+    assert (fmt.delimiter, fmt.decimal) == (";", ",")
+    lay = core.detect_layout(core.read_head(out, fmt), fmt)
+    assert (lay.header_row, lay.unit_row, lay.data_start, lay.base_col) == (1, 2, 3, 1)
+    g = core.read_text_table(out, fmt, lay)
+    assert [(c.name, c.unit) for c in g.channels] == [("a (그룹0)", "V"), ("cnt", ""), ("a (그룹1)", "km/h")]
+    assert g.timestamps[0] == pytest.approx(2.0) and len(g.timestamps) == 51
+    p = core.write_mf4([g], tmp_path / "back.mf4")
+    from asammdf import MDF
+
+    with MDF(p) as m:
+        s = m.get("cnt")
+        assert len(s.samples) == 51 and s.timestamps[0] == pytest.approx(2.0)
+
+
+def test_detect_layout_with_metadata_and_ms(tmp_path):
+    p = tmp_path / "m.csv"
+    p.write_text(
+        "Test report\nDate,2026-01-01\n\nidx,Time,Speed,Temp\n,ms,rpm,degC\n"
+        + "".join(f"{i},{i * 10},{1000 + i},{20 + i * 0.1:.1f}\n" for i in range(20)),
+        encoding="cp949",
+    )
+    fmt = core.detect_format(p)
+    lay = core.detect_layout(core.read_head(p, fmt), fmt)
+    assert (lay.header_row, lay.unit_row, lay.data_start, lay.base_col) == (4, 5, 6, 2)
+    assert lay.base_scale == pytest.approx(1e-3)
+    g = core.read_text_table(p, fmt, lay)
+    assert g.timestamps[1] == pytest.approx(0.01)
+    assert [c.name for c in g.channels] == ["idx", "Speed", "Temp"]
+
+
+def test_no_base_column_uses_dt(tmp_path):
+    p = tmp_path / "n.csv"
+    p.write_text("x,y\n1,2\n3,4\n5,6\n", encoding="utf-8")
+    fmt = core.detect_format(p)
+    lay = core.TableLayout(header_row=1, data_start=2, base_col=0, dt=0.5)
+    g = core.read_text_table(p, fmt, lay)
+    assert list(g.timestamps) == [0, 0.5, 1.0] and [c.name for c in g.channels] == ["x", "y"]
+
+
+def test_datetime_base_column(tmp_path):
+    p = tmp_path / "d.csv"
+    p.write_text("Timestamp,v\n2026-01-01 00:00:00,1\n2026-01-01 00:00:01.5,2\n", encoding="utf-8")
+    fmt = core.detect_format(p)
+    lay = core.detect_layout(core.read_head(p, fmt), fmt)
+    assert lay.base_col == 1
+    g = core.read_text_table(p, fmt, lay)
+    assert list(g.timestamps) == [0, 1.5]
+
+
+def test_tdms_to_mf4(tmp_path):
+    nptdms = pytest.importorskip("nptdms")
+    t = np.arange(0, 2, 0.01)
+    p = tmp_path / "x.tdms"
+    with nptdms.TdmsWriter(str(p)) as w:
+        w.write_segment([
+            nptdms.ChannelObject("Meas", "Time", t),
+            nptdms.ChannelObject("Meas", "Volt", np.sin(t), properties={"unit_string": "V"}),
+            nptdms.ChannelObject("Wave", "Acc", np.cos(t), properties={"wf_increment": 0.005}),
+        ])
+    groups = core.read_tdms(p)
+    assert [g.name for g in groups] == ["Meas", "Wave"]
+    assert groups[0].timestamps[1] == pytest.approx(0.01)
+    assert groups[1].timestamps[1] == pytest.approx(0.005)
+    assert groups[0].channels[0].unit == "V"
+    core.write_mf4(groups, tmp_path / "t.mf4")
+    from asammdf import MDF
+
+    with MDF(tmp_path / "t.mf4") as m:
+        assert {"Volt", "Acc"} <= set(m.channels_db)
+
+
+def test_envelope_keeps_peaks():
+    t = np.arange(100_000, dtype=float)
+    y = np.zeros_like(t)
+    y[54_321] = 7.0
+    et, ey = core.envelope(t, y, 1000)
+    assert len(et) <= 1000 and ey.max() == 7.0

@@ -67,3 +67,57 @@ jobs:
             python scripts/release_notes.py "${{ steps.ver.outputs.version }}" > notes.md
             gh release create "$tag" dist/*.exe --target "$GITHUB_SHA" --title "$tag" --notes-file notes.md
           fi
+
+  # MDF ↔ CSV 변환기 (mdf_converter). 새 버전이면 GitHub Release (태그 mdf-v<버전>) 생성
+  build-mdf:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: python -m pip install --upgrade pip pyinstaller pytest asammdf npTDMS matplotlib pandas
+
+      - name: Test
+        run: python -m pytest -q tests/test_mdf_converter.py
+
+      - name: Version
+        id: ver
+        run: echo "version=$(python -c 'import mdf_converter as p; print(p.__version__)')" >> "$GITHUB_OUTPUT"
+
+      - name: Build EXE
+        run: python build_mdf_exe.py
+
+      - name: Smoke test (EXE starts and stays up)
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem dist\MDF_CSV_Converter*.exe | Select-Object -First 1
+          $p = Start-Process -FilePath $exe.FullName -PassThru
+          Start-Sleep -Seconds 15
+          if ($p.HasExited) { Write-Error "EXE exited early (code $($p.ExitCode))"; exit 1 }
+          Stop-Process -Id $p.Id -Force
+          Write-Host "OK: $($exe.Name) $([math]::Round($exe.Length/1MB,1)) MB"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MDF_CSV_Converter_v${{ steps.ver.outputs.version }}
+          path: dist/MDF_CSV_Converter*.exe
+          if-no-files-found: error
+
+      - name: Release (new version only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="mdf-v${{ steps.ver.outputs.version }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag already released - skipping (bump mdf_converter.__version__ to publish a new release)"
+          else
+            python scripts/release_notes.py "${{ steps.ver.outputs.version }}" mdf_converter/CHANGELOG.md > notes.md
+            gh release create "$tag" dist/MDF_CSV_Converter*.exe --target "$GITHUB_SHA" --title "MDF ↔ CSV 변환기 $tag" --notes-file notes.md --latest=false
+          fi

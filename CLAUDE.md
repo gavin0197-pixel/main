@@ -1,6 +1,9 @@
 # 작업 규칙
 
 - 대상: Windows PowerPoint VBA 매크로를 만들어 주는 Python(tkinter) GUI. 배경과 사용자 선호는 `docs/chatgpt-handover.md`.
+- 같은 저장소의 별도 프로그램: `mdf_converter/` (MDF/MF4 ↔ CSV/TDMS 변환 GUI). 버전은 `mdf_converter/__init__.py`,
+  변경 이력은 `mdf_converter/CHANGELOG.md`로 따로 관리하고(아래 버전 규칙 동일), Release 태그는 `mdf-v<버전>`.
+  로직은 `core.py`(GUI 없음, `tests/test_mdf_converter.py`), 화면은 `gui.py`.
 - **버전 관리 (필수):** 기능이나 GUI를 수정해서 커밋할 때마다
   1. `ppt_macro_gen/__init__.py`의 `__version__`을 올린다 (기능 추가/변경 → 부 번호, 버그 수정 → 수 번호).
   2. `CHANGELOG.md` 맨 위에 `## [버전] - 날짜` 섹션을 추가한다 (`tests/test_version.py`가 검사).

@@ -1,0 +1,751 @@
+"""변환 로직 (GUI 없음, 테스트 가능).
+
+- MDF/MF4 → CSV: 채널 선택, 시간 범위, 샘플레이트(리샘플) 지정
+- CSV/TXT/TDMS → MF4: 채널 이름 행 · 단위 행 · 데이터 시작 행 · 기준(base) 열 지정, 자동 감지
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import math
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Iterable, Sequence
+
+import numpy as np
+
+Progress = Callable[[float, str], None] | None
+
+
+def _report(progress: Progress, frac: float, msg: str = "") -> None:
+    if progress:
+        progress(max(0.0, min(1.0, frac)), msg)
+
+
+# ═════════════════════════════════════════════════════════════════════
+#  MDF/MF4 → CSV
+# ═════════════════════════════════════════════════════════════════════
+
+
+@dataclass
+class ChannelInfo:
+    name: str
+    group: int
+    index: int
+    unit: str
+    samples: int
+    t_start: float
+    t_end: float
+    comment: str = ""
+
+    @property
+    def key(self) -> tuple[str, int, int]:
+        return (self.name, self.group, self.index)
+
+    @property
+    def rate(self) -> float:
+        """평균 샘플레이트 [Hz] (샘플이 2개 미만이면 0)."""
+        dur = self.t_end - self.t_start
+        return (self.samples - 1) / dur if self.samples > 1 and dur > 0 else 0.0
+
+    @property
+    def label(self) -> str:
+        return f"{self.name} [{self.unit}]" if self.unit else self.name
+
+
+@dataclass
+class MdfInfo:
+    path: Path
+    version: str
+    start_time: str
+    channels: list[ChannelInfo]
+    t_start: float
+    t_end: float
+
+    @property
+    def duration(self) -> float:
+        return max(0.0, self.t_end - self.t_start)
+
+
+def open_mdf(path: str | Path):
+    from asammdf import MDF
+
+    return MDF(str(path))
+
+
+def scan_mdf(mdf, path: str | Path = "", progress: Progress = None) -> MdfInfo:
+    """채널 목록과 각 채널 그룹의 시간 범위를 읽습니다 (데이터는 시간축만 읽음)."""
+    channels: list[ChannelInfo] = []
+    n_groups = len(mdf.groups)
+    t_min, t_max = math.inf, -math.inf
+    for g, grp in enumerate(mdf.groups):
+        _report(progress, g / max(1, n_groups), f"채널 그룹 {g + 1}/{n_groups} 읽는 중")
+        master_idx = mdf.masters_db.get(g, -1)
+        try:
+            cycles = int(grp.channel_group.cycles_nr)
+        except Exception:
+            cycles = 0
+        if cycles > 0:
+            try:
+                t = mdf.get_master(g)
+                ts, te = (float(t[0]), float(t[-1])) if len(t) else (0.0, 0.0)
+            except Exception:
+                ts, te = 0.0, 0.0
+        else:
+            ts, te = 0.0, 0.0
+        if cycles > 0:
+            t_min, t_max = min(t_min, ts), max(t_max, te)
+        for i, ch in enumerate(grp.channels):
+            if i == master_idx:
+                continue
+            name = getattr(ch, "name", "") or f"ch{g}_{i}"
+            unit = getattr(ch, "unit", "") or ""
+            # 구조체(바이트 배열 컨테이너) 등 자식 채널을 가진 컴포지트는 그대로 둠 (값이 아닌 채널은 추출 시 건너뜀)
+            comment = getattr(ch, "comment", "") or ""
+            channels.append(ChannelInfo(name, g, i, str(unit), cycles, ts, te, str(comment)))
+    _report(progress, 1.0, "완료")
+    if not math.isfinite(t_min):
+        t_min = t_max = 0.0
+    try:
+        start = str(mdf.start_time)
+    except Exception:
+        start = ""
+    return MdfInfo(Path(path), str(getattr(mdf, "version", "")), start, channels, t_min, t_max)
+
+
+def load_signal(mdf, ch: ChannelInfo, t_start: float | None = None, t_end: float | None = None):
+    """(timestamps, samples) — 숫자 1차원 채널만. 아니면 None."""
+    sig = mdf.get(ch.name, ch.group, ch.index)
+    if t_start is not None or t_end is not None:
+        sig = sig.cut(start=t_start, stop=t_end, include_ends=False)
+    samples = np.asarray(sig.samples)
+    if samples.ndim != 1 or samples.dtype.kind not in "biuf":
+        return None
+    return np.asarray(sig.timestamps, dtype=float), samples
+
+
+def envelope(t: np.ndarray, y: np.ndarray, max_points: int = 4000) -> tuple[np.ndarray, np.ndarray]:
+    """그래프용 축소: 구간마다 최소/최대를 남겨 피크가 사라지지 않게 함."""
+    n = len(t)
+    if n <= max_points:
+        return t, y
+    bins = max_points // 2
+    edges = np.linspace(0, n, bins + 1).astype(int)
+    yf = y.astype(float)
+    out_t = np.empty(bins * 2)
+    out_y = np.empty(bins * 2)
+    starts = edges[:-1]
+    mins = np.minimum.reduceat(yf, starts)
+    maxs = np.maximum.reduceat(yf, starts)
+    arg_t0 = t[starts]
+    arg_t1 = t[np.maximum(edges[1:] - 1, starts)]
+    out_t[0::2], out_t[1::2] = arg_t0, arg_t1
+    out_y[0::2], out_y[1::2] = mins, maxs
+    return out_t, out_y
+
+
+def time_grid(t_start: float, t_end: float, rate: float) -> np.ndarray:
+    if rate <= 0:
+        raise ValueError("샘플레이트는 0보다 커야 합니다")
+    if t_end < t_start:
+        raise ValueError("끝 시간이 시작 시간보다 작습니다")
+    n = int(math.floor((t_end - t_start) * rate + 1e-9)) + 1
+    return t_start + np.arange(n) / rate
+
+
+def estimate_rows(
+    channels: Sequence[ChannelInfo], t_start: float, t_end: float, rate: float | None
+) -> int:
+    """CSV 행 수 추정. rate=None 이면 원본 샘플(가장 빠른 채널의 시간축) 기준."""
+    if not channels or t_end < t_start:
+        return 0
+    if rate:
+        return int(math.floor((t_end - t_start) * rate + 1e-9)) + 1
+    best = 0
+    for ch in channels:
+        dur = ch.t_end - ch.t_start
+        if ch.samples <= 1 or dur <= 0:
+            best = max(best, ch.samples)
+            continue
+        lo, hi = max(t_start, ch.t_start), min(t_end, ch.t_end)
+        if hi >= lo:
+            best = max(best, int((hi - lo) / dur * (ch.samples - 1)) + 1)
+    return best
+
+
+def estimate_csv_bytes(n_rows: int, n_channels: int, bytes_per_value: int = 12) -> int:
+    return n_rows * (n_channels + 1) * bytes_per_value
+
+
+def human_size(n: float) -> str:
+    for u in ("B", "KB", "MB", "GB"):
+        if n < 1024 or u == "GB":
+            return f"{n:.0f} {u}" if u == "B" else f"{n:.1f} {u}"
+        n /= 1024
+    return f"{n:.1f} GB"
+
+
+def _resample_to(t: np.ndarray, y: np.ndarray, grid: np.ndarray) -> np.ndarray:
+    """실수 채널은 선형 보간, 정수/불리언 채널은 직전 값 유지. 데이터 범위 밖은 빈 칸(NaN)."""
+    out = np.full(len(grid), np.nan)
+    if len(t) == 0:
+        return out
+    inside = (grid >= t[0]) & (grid <= t[-1])
+    if not inside.any():
+        return out
+    g = grid[inside]
+    if y.dtype.kind == "f":
+        out[inside] = np.interp(g, t, y.astype(float))
+    else:
+        idx = np.searchsorted(t, g, side="right") - 1
+        out[inside] = y[np.clip(idx, 0, len(y) - 1)].astype(float)
+    return out
+
+
+HEADER_NAME = "name"          # 이름만
+HEADER_NAME_UNIT = "name_unit"  # 이름 [단위]
+HEADER_UNIT_ROW = "unit_row"    # 1행 이름, 2행 단위
+
+
+@dataclass
+class CsvOptions:
+    t_start: float | None = None
+    t_end: float | None = None
+    rate: float | None = None          # None = 원본 샘플
+    time_from_zero: bool = False
+    header: str = HEADER_NAME_UNIT
+    delimiter: str = ","
+    decimal: str = "."
+    encoding: str = "utf-8-sig"       # 엑셀에서 한글이 깨지지 않음
+    float_format: str = "%.10g"
+    time_name: str = "time"
+    chunk_rows: int = 200_000
+
+
+@dataclass
+class ExportResult:
+    path: Path
+    rows: int
+    columns: int
+    skipped: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+
+def _unique_names(chs: Sequence[ChannelInfo]) -> list[str]:
+    counts: dict[str, int] = {}
+    for c in chs:
+        counts[c.name] = counts.get(c.name, 0) + 1
+    names = []
+    for c in chs:
+        names.append(c.name if counts[c.name] == 1 else f"{c.name} (그룹{c.group})")
+    return names
+
+
+def export_csv(
+    mdf,
+    channels: Sequence[ChannelInfo],
+    out_path: str | Path,
+    opt: CsvOptions,
+    progress: Progress = None,
+    cancel: Callable[[], bool] | None = None,
+) -> ExportResult:
+    if not channels:
+        raise ValueError("추출할 채널을 하나 이상 선택하세요")
+    out_path = Path(out_path)
+    t0 = opt.t_start
+    t1 = opt.t_end
+    if t0 is not None and t1 is not None and t1 < t0:
+        raise ValueError("끝 시간이 시작 시간보다 작습니다")
+    if opt.decimal == opt.delimiter:
+        raise ValueError("소수점 기호와 구분자가 같으면 안 됩니다")
+
+    # 1) 신호 읽기
+    loaded: list[tuple[ChannelInfo, np.ndarray, np.ndarray]] = []
+    skipped: list[str] = []
+    notes: list[str] = []
+    for k, ch in enumerate(channels):
+        if cancel and cancel():
+            raise InterruptedError
+        _report(progress, 0.4 * k / len(channels), f"읽는 중: {ch.name}")
+        try:
+            r = load_signal(mdf, ch, t0, t1)
+        except Exception as e:  # pragma: no cover - 파일별 예외
+            skipped.append(f"{ch.name} ({e})")
+            continue
+        if r is None:
+            skipped.append(f"{ch.name} (숫자 채널 아님)")
+            continue
+        loaded.append((ch, r[0], r[1]))
+    if not loaded:
+        raise ValueError("추출할 수 있는 숫자 채널이 없습니다: " + ", ".join(skipped))
+
+    # 2) 시간축 결정
+    lo = min((t[0] for _, t, _ in loaded if len(t)), default=0.0)
+    hi = max((t[-1] for _, t, _ in loaded if len(t)), default=0.0)
+    if opt.rate:
+        start = t0 if t0 is not None else lo
+        stop = t1 if t1 is not None else hi
+        grid = time_grid(start, stop, opt.rate)
+    else:
+        groups = {ch.group for ch, _, _ in loaded}
+        # 가장 샘플이 많은(빠른) 채널의 시간축을 사용
+        ch_best, grid, _ = max(loaded, key=lambda x: len(x[1]))
+        if len(groups) > 1:
+            notes.append(
+                f"선택한 채널들의 시간축이 서로 달라서 가장 빠른 채널({ch_best.name})의 시간축에 맞춰 보간했습니다."
+            )
+
+    if len(grid) == 0:
+        raise ValueError("선택한 시간 범위에 데이터가 없습니다")
+    columns = [_resample_to(t, y, grid) if not (len(t) == len(grid) and np.array_equal(t, grid)) else y
+               for _, t, y in loaded]
+    chs = [c for c, _, _ in loaded]
+    names = _unique_names(chs)
+    if opt.header == HEADER_NAME_UNIT:
+        header = [opt.time_name + " [s]"] + [f"{n} [{c.unit}]" if c.unit else n for n, c in zip(names, chs)]
+    else:
+        header = [opt.time_name] + names
+    unit_row = ["s"] + [c.unit for c in chs] if opt.header == HEADER_UNIT_ROW else None
+    time_col = grid - grid[0] if (opt.time_from_zero and len(grid)) else grid
+
+    # 3) 쓰기 (덩어리 단위)
+    n = len(grid)
+    with open(out_path, "w", newline="", encoding=opt.encoding) as f:
+        w = csv.writer(f, delimiter=opt.delimiter, lineterminator="\n")
+        w.writerow(header)
+        if unit_row:
+            w.writerow(unit_row)
+        step = max(1, opt.chunk_rows)
+        for s in range(0, n, step):
+            if cancel and cancel():
+                raise InterruptedError
+            _report(progress, 0.4 + 0.6 * s / max(1, n), f"쓰는 중: {s:,}/{n:,} 행")
+            e = min(n, s + step)
+            block = np.column_stack([time_col[s:e]] + [np.asarray(c[s:e], dtype=float) for c in columns])
+            buf = io.StringIO()
+            np.savetxt(buf, block, fmt=opt.float_format, delimiter="\x00")
+            text = buf.getvalue().replace("nan", "")
+            if opt.decimal != ".":
+                text = text.replace(".", opt.decimal)
+            f.write(text.replace("\x00", opt.delimiter))
+    _report(progress, 1.0, "완료")
+    return ExportResult(out_path, n, len(header), skipped, notes)
+
+
+# ═════════════════════════════════════════════════════════════════════
+#  CSV/TXT/TDMS → MF4
+# ═════════════════════════════════════════════════════════════════════
+
+TIME_NAME_RE = re.compile(
+    r"^(t|time|times|timestamp|timestamps|zeit|시간|시각|sec|seconds|time\s*\[.*\]|time\s*\(.*\)|time_s|time_sec)$",
+    re.I,
+)
+_NUM_RE = re.compile(r"^[+-]?(\d+([.,]\d*)?|[.,]\d+)([eE][+-]?\d+)?$")
+_UNIT_HINT_RE = re.compile(r"^\[.*\]$|^\(.*\)$")
+TIME_UNITS = {"s": 1.0, "ms": 1e-3, "us": 1e-6, "µs": 1e-6, "ns": 1e-9, "min": 60.0, "h": 3600.0}
+
+
+def _is_num(s: str) -> bool:
+    return bool(_NUM_RE.match(s.strip()))
+
+
+@dataclass
+class TextFormat:
+    encoding: str = "utf-8"
+    delimiter: str = ","
+    decimal: str = "."
+
+
+@dataclass
+class TableLayout:
+    header_row: int = 1        # 1부터 셈, 0 = 이름 행 없음
+    unit_row: int = 0          # 0 = 없음
+    data_start: int = 2        # 1부터 셈
+    base_col: int = 1          # 1부터 셈, 0 = 없음(행 번호 × dt)
+    base_scale: float = 1.0    # 기준 열 값 × 배율 = 초
+    dt: float = 1.0            # base_col=0 일 때 샘플 간격 [s]
+
+
+def detect_format(path: str | Path, n_bytes: int = 256 * 1024) -> TextFormat:
+    raw = Path(path).read_bytes()[:n_bytes]
+    enc = "utf-8"
+    for cand in ("utf-8-sig", "utf-8", "cp949", "latin-1"):
+        try:
+            raw.decode(cand)
+            enc = cand
+            break
+        except UnicodeDecodeError:
+            # 잘린 다중바이트 문자 때문일 수 있으므로 끝 몇 바이트 무시하고 재시도
+            try:
+                raw[:-4].decode(cand)
+                enc = cand
+                break
+            except UnicodeDecodeError:
+                continue
+    if enc == "utf-8" and raw.startswith(b"\xef\xbb\xbf"):
+        enc = "utf-8-sig"
+    text = raw.decode(enc, errors="replace")
+    lines = [ln for ln in text.splitlines()[:200] if ln.strip()]
+    best, best_score = ",", -1.0
+    for d in (",", ";", "\t", "|"):
+        counts = [ln.count(d) for ln in lines[-100:]]
+        if not counts or max(counts) == 0:
+            continue
+        common = max(set(counts), key=counts.count)
+        score = counts.count(common) / len(counts) * (1 + min(common, 50) / 50)
+        if common > 0 and score > best_score:
+            best, best_score = d, score
+    if best_score < 0 and lines and len(lines[-1].split()) > 1:
+        best = " "
+    dec = "."
+    if best in (";", "\t", " ", "|"):
+        cells = [c.strip() for ln in lines[-50:] for c in _split(ln, best)]
+        comma = sum(bool(re.match(r"^[+-]?\d+,\d+([eE][+-]?\d+)?$", c)) for c in cells)
+        dot = sum(bool(re.match(r"^[+-]?\d*\.\d+([eE][+-]?\d+)?$", c)) for c in cells)
+        if comma > dot:
+            dec = ","
+    return TextFormat(enc, best, dec)
+
+
+def _split(line: str, delim: str) -> list[str]:
+    if delim == " ":
+        return line.split()
+    return next(csv.reader([line], delimiter=delim))
+
+
+def read_head(path: str | Path, fmt: TextFormat, n_rows: int = 60) -> list[list[str]]:
+    rows: list[list[str]] = []
+    with open(path, "r", encoding=fmt.encoding, errors="replace", newline="") as f:
+        for line in f:
+            rows.append([c.strip() for c in _split(line.rstrip("\r\n"), fmt.delimiter)] if line.strip() else [])
+            if len(rows) >= n_rows:
+                break
+    return rows
+
+
+def _row_numeric_ratio(row: list[str]) -> float:
+    cells = [c for c in row if c != ""]
+    if not cells:
+        return 0.0
+    return sum(_is_num(c) for c in cells) / len(cells)
+
+
+def _looks_like_unit_row(row: list[str]) -> bool:
+    """단위 행처럼 보이는지: 숫자가 없고, 칸이 비었거나 짧은 단위 기호(s, V, km/h, [rpm] 등)뿐."""
+    if not row or _row_numeric_ratio(row) > 0:
+        return False
+    cells = [c for c in row if c != ""]
+    return all(bool(_UNIT_HINT_RE.match(c)) or (len(c) <= 8 and " " not in c) for c in cells)
+
+
+def _guess_time_scale(name: str, unit: str) -> float:
+    u = unit.strip().strip("[]()").strip().lower()
+    if u in TIME_UNITS:
+        return TIME_UNITS[u]
+    m = re.search(r"[\[(]\s*(ms|us|µs|ns|s|min|h)\s*[\])]", name, re.I)
+    if m:
+        return TIME_UNITS[m.group(1).lower()]
+    return 1.0
+
+
+def detect_layout(rows: list[list[str]], fmt: TextFormat | None = None) -> TableLayout:
+    """앞부분 행들로 채널 이름 행, 단위 행, 데이터 시작 행, 기준 열을 추정합니다."""
+    dec = fmt.decimal if fmt else "."
+    n = len(rows)
+    data_start = None
+    for i in range(n):
+        if _row_numeric_ratio(rows[i]) >= 0.5:
+            nxt = [r for r in rows[i : i + 5] if r]
+            if all(_row_numeric_ratio(r) >= 0.5 for r in nxt):
+                data_start = i
+                break
+    if data_start is None:
+        return TableLayout()
+    ncols = len(rows[data_start])
+    text_rows = [
+        j for j in range(data_start)
+        if rows[j] and _row_numeric_ratio(rows[j]) < 0.5 and len(rows[j]) >= max(2, ncols // 2)
+    ]
+    header = unit = 0
+    if text_rows:
+        last = text_rows[-1]
+        if (
+            len(text_rows) >= 2
+            and text_rows[-2] == last - 1
+            and last == data_start - 1
+            and _looks_like_unit_row(rows[last])
+        ):
+            header, unit = last, last + 1  # 1부터 셈: 이름 행 = last(0부터 last-1), 단위 행 = last+1
+        else:
+            header = last + 1
+    names = rows[header - 1] if header else []
+    units = rows[unit - 1] if unit else []
+
+    base = 0
+    for c in range(ncols):
+        nm = names[c] if c < len(names) else ""
+        bare = re.sub(r"\s*[\[(].*[\])]\s*$", "", nm).strip()
+        if TIME_NAME_RE.match(nm.strip()) or TIME_NAME_RE.match(bare):
+            base = c + 1
+            break
+    if not base:
+        sample = [r for r in rows[data_start:] if r]
+        for c in range(ncols):
+            try:
+                vals = [float(r[c].replace(dec, ".") if dec != "." else r[c]) for r in sample if c < len(r)]
+            except ValueError:
+                continue
+            if len(vals) >= 2 and all(b > a for a, b in zip(vals, vals[1:])):
+                base = c + 1
+                break
+    scale = 1.0
+    if base:
+        nm = names[base - 1] if base - 1 < len(names) else ""
+        un = units[base - 1] if base - 1 < len(units) else ""
+        scale = _guess_time_scale(nm, un)
+    return TableLayout(header, unit, data_start + 1, base, scale)
+
+
+@dataclass
+class ChannelData:
+    name: str
+    unit: str
+    values: np.ndarray
+
+
+@dataclass
+class GroupData:
+    name: str
+    timestamps: np.ndarray
+    channels: list[ChannelData]
+    notes: list[str] = field(default_factory=list)
+
+
+def _to_seconds(col, scale: float):
+    import pandas as pd
+
+    num = pd.to_numeric(col, errors="coerce")
+    if num.notna().mean() >= 0.95:
+        return num.to_numpy(dtype=float) * scale, None
+    try:
+        dt = pd.to_datetime(col, errors="coerce", format="mixed")
+    except (TypeError, ValueError):  # 오래된 pandas
+        dt = pd.to_datetime(col, errors="coerce")
+    if dt.notna().mean() >= 0.95:
+        secs = (dt - dt.dropna().iloc[0]).dt.total_seconds().to_numpy(dtype=float)
+        return secs, "기준 열을 날짜/시각으로 읽어 첫 행부터의 경과 초로 바꿨습니다."
+    raise ValueError("기준 열이 숫자나 날짜/시각이 아닙니다. 다른 열을 선택하세요.")
+
+
+def read_text_table(
+    path: str | Path, fmt: TextFormat, lay: TableLayout, progress: Progress = None
+) -> GroupData:
+    import pandas as pd
+
+    _report(progress, 0.05, "파일 읽는 중")
+    head = read_head(path, fmt, max(lay.header_row, lay.unit_row, 1) + 1)
+    names = head[lay.header_row - 1] if lay.header_row and lay.header_row <= len(head) else []
+    units = head[lay.unit_row - 1] if lay.unit_row and lay.unit_row <= len(head) else []
+    sep = r"\s+" if fmt.delimiter == " " else fmt.delimiter
+    df = pd.read_csv(
+        path,
+        sep=sep,
+        header=None,
+        skiprows=max(0, lay.data_start - 1),
+        encoding=fmt.encoding,
+        decimal=fmt.decimal,
+        dtype=str,
+        skip_blank_lines=True,
+        engine="python" if sep == r"\s+" else "c",
+        keep_default_na=False,
+        na_values=[""],
+        encoding_errors="replace",
+    )
+    _report(progress, 0.5, f"{len(df):,} 행 읽음, 숫자로 변환 중")
+    df = df.dropna(how="all")
+    notes: list[str] = []
+    ncol = df.shape[1]
+
+    def col_name(c: int) -> str:
+        nm = names[c].strip() if c < len(names) else ""
+        return nm or f"col{c + 1}"
+
+    def col_unit(c: int) -> str:
+        u = units[c].strip() if c < len(units) else ""
+        return u.strip("[]()").strip() if _UNIT_HINT_RE.match(u) else u
+
+    if lay.base_col:
+        if not 1 <= lay.base_col <= ncol:
+            raise ValueError(f"기준 열 번호는 1~{ncol} 사이여야 합니다")
+        t, note = _to_seconds(df.iloc[:, lay.base_col - 1].str.replace(fmt.decimal, ".", regex=False)
+                              if fmt.decimal != "." else df.iloc[:, lay.base_col - 1], lay.base_scale)
+        if note:
+            notes.append(note)
+        ok = ~np.isnan(t)
+        if not ok.all():
+            notes.append(f"기준 열 값이 비었거나 숫자가 아닌 {int((~ok).sum())}개 행을 뺐습니다.")
+            df = df[ok]
+            t = t[ok]
+    else:
+        t = np.arange(len(df)) * float(lay.dt)
+    if len(t) > 1 and np.any(np.diff(t) <= 0):
+        notes.append("기준 열이 계속 증가하지 않습니다 (같은 값 또는 감소 구간 있음).")
+
+    chans: list[ChannelData] = []
+    skipped = []
+    for c in range(ncol):
+        if c == lay.base_col - 1:
+            continue
+        s = df.iloc[:, c]
+        if fmt.decimal != ".":
+            s = s.str.replace(fmt.decimal, ".", regex=False)
+        v = pd.to_numeric(s, errors="coerce")
+        if v.notna().sum() == 0:
+            if s.notna().sum():
+                skipped.append(col_name(c))
+            continue
+        chans.append(ChannelData(col_name(c), col_unit(c), v.to_numpy(dtype=float)))
+    if skipped:
+        notes.append("숫자가 아니어서 뺀 열: " + ", ".join(skipped))
+    base_name = col_name(lay.base_col - 1) if lay.base_col else "time"
+    _report(progress, 1.0, "완료")
+    return GroupData(Path(path).stem, t, chans, notes + [f"기준: {base_name}"])
+
+
+# ── TDMS ─────────────────────────────────────────────────────────────
+
+BASE_AUTO = "(자동)"
+BASE_WAVEFORM = "(파형 속성 wf_increment)"
+BASE_INDEX = "(행 번호 × dt)"
+
+
+@dataclass
+class TdmsChannelInfo:
+    group: str
+    name: str
+    length: int
+    unit: str
+    wf_increment: float | None
+    dtype: str
+
+
+def scan_tdms(path: str | Path) -> list[TdmsChannelInfo]:
+    from nptdms import TdmsFile
+
+    out = []
+    with TdmsFile.open(str(path)) as f:
+        for g in f.groups():
+            for ch in g.channels():
+                p = ch.properties
+                inc = p.get("wf_increment")
+                out.append(
+                    TdmsChannelInfo(
+                        g.name, ch.name, len(ch), str(p.get("unit_string", "") or ""),
+                        float(inc) if inc not in (None, "") else None, str(ch.dtype),
+                    )
+                )
+    return out
+
+
+def auto_tdms_base(infos: Iterable[TdmsChannelInfo]) -> str:
+    infos = list(infos)
+    for i in infos:
+        if TIME_NAME_RE.match(i.name.strip()):
+            return i.name
+    if any(i.wf_increment for i in infos):
+        return BASE_WAVEFORM
+    return BASE_INDEX
+
+
+def read_tdms(
+    path: str | Path, base: str = BASE_AUTO, dt: float = 1.0, base_scale: float = 1.0, progress: Progress = None
+) -> list[GroupData]:
+    """TDMS 그룹마다 MF4 채널 그룹 하나. base: 채널 이름 / BASE_WAVEFORM / BASE_INDEX / BASE_AUTO."""
+    from nptdms import TdmsFile
+
+    groups: list[GroupData] = []
+    f = TdmsFile.read(str(path))
+    all_groups = f.groups()
+    for gi, g in enumerate(all_groups):
+        _report(progress, gi / max(1, len(all_groups)), f"그룹 읽는 중: {g.name}")
+        chs = g.channels()
+        if not chs:
+            continue
+        infos = [
+            TdmsChannelInfo(g.name, c.name, len(c), str(c.properties.get("unit_string", "") or ""),
+                            c.properties.get("wf_increment"), str(c.dtype))
+            for c in chs
+        ]
+        b = auto_tdms_base(infos) if base == BASE_AUTO else base
+        names = [c.name for c in chs]
+        notes: list[str] = []
+        base_ch = None
+        if b not in (BASE_WAVEFORM, BASE_INDEX) and b not in names:
+            b = auto_tdms_base(infos) if base != BASE_AUTO else BASE_INDEX
+            if b not in (BASE_WAVEFORM, BASE_INDEX) and b not in names:
+                b = BASE_INDEX
+            notes.append(f"그룹 '{g.name}'에 기준 채널 '{base}'이(가) 없어 '{b}'을(를) 사용했습니다.")
+        if b in names:
+            base_ch = g[b]
+            raw = base_ch[:]
+            if np.issubdtype(np.asarray(raw).dtype, np.datetime64):
+                arr = np.asarray(raw).astype("datetime64[ns]").astype(np.int64)
+                t = (arr - arr[0]) / 1e9
+                notes.append("기준 채널(날짜/시각)을 경과 초로 바꿨습니다.")
+            else:
+                t = np.asarray(raw, dtype=float) * base_scale
+        data_chs = [c for c in chs if c is not base_ch]
+        n = max((len(c) for c in data_chs), default=len(base_ch) if base_ch is not None else 0)
+        if b == BASE_WAVEFORM:
+            c0 = next((c for c in data_chs if c.properties.get("wf_increment")), data_chs[0] if data_chs else None)
+            inc = float(c0.properties.get("wf_increment", dt)) if c0 is not None else dt
+            off = float(c0.properties.get("wf_start_offset", 0.0) or 0.0) if c0 is not None else 0.0
+            t = off + np.arange(n) * inc
+        elif b == BASE_INDEX:
+            t = np.arange(n) * float(dt)
+        out_chs = []
+        skipped = []
+        for c in data_chs:
+            v = np.asarray(c[:])
+            if v.dtype.kind not in "biuf":
+                skipped.append(c.name)
+                continue
+            v = v.astype(float)
+            if len(v) != len(t):
+                m = min(len(v), len(t))
+                notes.append(f"'{c.name}' 길이({len(v)})가 기준({len(t)})과 달라 {m}개로 맞췄습니다.")
+                if len(v) < len(t):
+                    v = np.concatenate([v, np.full(len(t) - len(v), np.nan)])
+                else:
+                    v = v[: len(t)]
+            out_chs.append(ChannelData(c.name, str(c.properties.get("unit_string", "") or ""), v))
+        if skipped:
+            notes.append(f"'{g.name}'에서 숫자가 아니어서 뺀 채널: " + ", ".join(skipped))
+        notes.append(f"그룹 '{g.name}' 기준: {b}")
+        groups.append(GroupData(g.name, np.asarray(t, dtype=float), out_chs, notes))
+    _report(progress, 1.0, "완료")
+    return groups
+
+
+# ── MF4 쓰기 ─────────────────────────────────────────────────────────
+
+
+def write_mf4(groups: Sequence[GroupData], out_path: str | Path, compress: bool = True, progress: Progress = None) -> Path:
+    from asammdf import MDF, Signal
+
+    if not any(g.channels for g in groups):
+        raise ValueError("MF4로 쓸 숫자 채널이 없습니다")
+    mdf = MDF(version="4.10")
+    for gi, g in enumerate(groups):
+        if not g.channels:
+            continue
+        _report(progress, 0.8 * gi / max(1, len(groups)), f"채널 그룹 추가: {g.name}")
+        sigs = [Signal(c.values, g.timestamps, name=c.name, unit=c.unit) for c in g.channels]
+        mdf.append(sigs, acq_name=g.name, comment=f"converted from {g.name}")
+    _report(progress, 0.85, "저장 중")
+    out = mdf.save(str(out_path), overwrite=True, compression=2 if compress else 0)
+    mdf.close()
+    _report(progress, 1.0, "완료")
+    return Path(out)
