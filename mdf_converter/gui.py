@@ -15,10 +15,13 @@ matplotlib.use("TkAgg")
 from matplotlib import font_manager  # noqa: E402
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk  # noqa: E402
 from matplotlib.figure import Figure  # noqa: E402
+from matplotlib.gridspec import GridSpec  # noqa: E402
+from matplotlib.ticker import LinearLocator  # noqa: E402
 
 from . import APP_NAME, __version__, core  # noqa: E402
 
 CHECK_ON, CHECK_OFF = "☑", "☐"
+DIV_AUTO = "자동"
 PLOT_SPLIT = "Y축별로 위아래로 나누기"
 PLOT_OVERLAY = "한 그래프에 겹치기 (Y축 왼쪽·오른쪽)"
 AXIS_COLORS = ("#1f4e9c", "#b03a2e", "#1e7b34", "#7d3c98", "#b9770e")
@@ -209,13 +212,22 @@ class MdfToCsvTab(ttk.Frame):
         sp = ttk.Spinbox(prow, from_=1, to=core.MAX_Y_AXES, width=3, textvariable=self.n_axes_var,
                          state="readonly", command=self.set_n_axes)
         sp.pack(side="left")
+        ttk.Button(prow, text="높이 같게", command=self.reset_panel_heights).pack(side="left", padx=(8, 0))
         self.plot_msg = tk.StringVar()
         ttk.Label(prow, textvariable=self.plot_msg, foreground="#666").pack(side="left", padx=8)
         self.fig = Figure(figsize=(6, 4), dpi=96)
         self.canvas = FigureCanvasTkAgg(self.fig, master=right)
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
-        tb = NavigationToolbar2Tk(self.canvas, right, pack_toolbar=False)
+        tb = self.toolbar = NavigationToolbar2Tk(self.canvas, right, pack_toolbar=False)
         tb.update()
+        # 위아래로 나눈 그래프 사이 경계를 끌어서 높이 조절
+        self.panel_ratio: dict[int, float] = {}
+        self._split_axes: list = []
+        self._split_nos: list[int] = []
+        self._drag = None
+        self.canvas.mpl_connect("button_press_event", self._on_press)
+        self.canvas.mpl_connect("motion_notify_event", self._on_motion)
+        self.canvas.mpl_connect("button_release_event", self._on_release)
         yf = ttk.Frame(right)
         # 그래프가 공간을 먼저 차지해도 툴바·Y 범위 칸이 보이도록 아래쪽부터 배치
         yf.pack(side="bottom", fill="x", pady=(2, 0), before=self.canvas.get_tk_widget())
@@ -224,20 +236,28 @@ class MdfToCsvTab(ttk.Frame):
         self.yname_vars: list[tk.StringVar] = []
         # Y축 범위 칸: 두 개씩 나란히 (5개여도 그래프가 작아지지 않게)
         self.ylim_rows = []
+        self.ydiv_vars: list[tk.StringVar] = []
         for a in range(core.MAX_Y_AXES):
             cell = ttk.Frame(yf)
             self.ylim_rows.append(cell)
             ttk.Label(cell, text=f"Y{a + 1}:", foreground=AXIS_COLORS[a], width=3).pack(side="left")
             lo, hi = tk.StringVar(), tk.StringVar()
             for var, w in ((lo, "최소"), (hi, "최대")):
-                e = ttk.Entry(cell, textvariable=var, width=8)
+                e = ttk.Entry(cell, textvariable=var, width=7)
                 e.pack(side="left", padx=1)
                 e.bind("<Return>", lambda ev: self._draw())
                 e.bind("<FocusOut>", lambda ev: self._draw())
                 if w == "최소":
                     ttk.Label(cell, text="~").pack(side="left")
             ttk.Button(cell, text="자동", width=4,
-                       command=lambda lo=lo, hi=hi: (lo.set(""), hi.set(""), self._draw())).pack(side="left", padx=(2, 14))
+                       command=lambda lo=lo, hi=hi: (lo.set(""), hi.set(""), self._draw())).pack(side="left", padx=2)
+            ttk.Label(cell, text="칸").pack(side="left")
+            dv = tk.StringVar(value=DIV_AUTO)
+            dcb = ttk.Combobox(cell, textvariable=dv, width=4, state="readonly",
+                               values=[DIV_AUTO] + [str(n) for n in range(1, 21)])
+            dcb.pack(side="left", padx=(1, 14))
+            dcb.bind("<<ComboboxSelected>>", lambda ev: self._draw())
+            self.ydiv_vars.append(dv)
             self.ylim_vars.append((lo, hi))
             self.yname_vars.append(tk.StringVar())
         # 확대한 범위를 칸에 채우는 버튼은 그래프 툴바 오른쪽에
@@ -699,6 +719,62 @@ class MdfToCsvTab(ttk.Frame):
         if not self.worker.run(job, done, self._error, self._progress):
             self.plot_msg.set("")
 
+    # ── 그래프 높이 드래그 ──
+    def reset_panel_heights(self) -> None:
+        self.panel_ratio.clear()
+        self._draw()
+
+    def _boundary_at(self, y_px: float) -> int | None:
+        """마우스 y(픽셀)가 i번째와 i+1번째 그래프 사이 경계 근처면 i."""
+        axes = self._split_axes
+        if len(axes) < 2:
+            return None
+        h = self.fig.bbox.height
+        for i in range(len(axes) - 1):
+            upper = axes[i].get_position().y0 * h
+            lower = axes[i + 1].get_position().y1 * h
+            if lower - 6 <= y_px <= upper + 6:
+                return i
+        return None
+
+    def _toolbar_busy(self) -> bool:
+        return bool(getattr(self.toolbar, "mode", ""))
+
+    def _on_press(self, ev) -> None:
+        if ev.button != 1 or self._toolbar_busy():
+            return
+        i = self._boundary_at(ev.y)
+        if i is not None:
+            self._drag = i
+
+    def _on_motion(self, ev) -> None:
+        widget = self.canvas.get_tk_widget()
+        if self._drag is None:
+            if not self._toolbar_busy():
+                near = self._boundary_at(ev.y) is not None
+                widget.configure(cursor="sb_v_double_arrow" if near else "")
+            return
+        i = self._drag
+        a, b = self._split_axes[i], self._split_axes[i + 1]
+        h = self.fig.bbox.height
+        top, bottom = a.get_position().y1 * h, b.get_position().y0 * h
+        if top - bottom < 40:
+            return
+        # 두 그래프 높이의 합은 그대로, 경계 위치만 마우스를 따라감 (각 그래프 최소 10%)
+        frac = min(0.9, max(0.1, (top - ev.y) / (top - bottom)))
+        n_a, n_b = self._split_nos[i], self._split_nos[i + 1]
+        total = self.panel_ratio.get(n_a, 1.0) + self.panel_ratio.get(n_b, 1.0)
+        self.panel_ratio[n_a] = total * frac
+        self.panel_ratio[n_b] = total * (1 - frac)
+        self._gs.set_height_ratios([self.panel_ratio.get(no, 1.0) for no in self._split_nos])
+        for ax, spec in zip(self._split_axes, self._gs):
+            ax.set_subplotspec(spec)
+        self.fig.tight_layout()
+        self.canvas.draw_idle()
+
+    def _on_release(self, ev) -> None:
+        self._drag = None
+
     def ylim_from_plot(self) -> None:
         """툴바로 확대한 뒤 누르면 각 Y축의 현재 범위를 칸에 채움."""
         for no, ax in self._axes_by_no.items():
@@ -753,12 +829,15 @@ class MdfToCsvTab(ttk.Frame):
                 self._axes_by_no[no] = tw
             x_axes = [host]
         else:
+            gs = GridSpec(len(nos), 1, figure=self.fig,
+                          height_ratios=[self.panel_ratio.get(no, 1.0) for no in nos])
             first = None
             for i, no in enumerate(nos):
-                ax = self.fig.add_subplot(len(nos), 1, i + 1, sharex=first)
+                ax = self.fig.add_subplot(gs[i], sharex=first)
                 first = first or ax
                 self._axes_by_no[no] = ax
             x_axes = list(self._axes_by_no.values())
+            self._gs = gs
 
         errs = []
         handles = []
@@ -787,6 +866,10 @@ class MdfToCsvTab(ttk.Frame):
             if lo is not None or hi is not None:
                 cur = ax.get_ylim()
                 ax.set_ylim(lo if lo is not None else cur[0], hi if hi is not None else cur[1])
+            div = self.ydiv_vars[no - 1].get()
+            if div != DIV_AUTO:
+                # 칸 N개 = 눈금 N+1개를 범위에 똑같은 간격으로 (겹쳐 그리기에서 같은 칸 수면 격자가 맞음)
+                ax.yaxis.set_major_locator(LinearLocator(int(div) + 1))
             names = ", ".join(self.by_iid[k].name for k in groups[no])
             self.yname_vars[no - 1].set(names if len(names) < 60 else names[:57] + "...")
             if not overlay:
@@ -809,6 +892,11 @@ class MdfToCsvTab(ttk.Frame):
                 ax.tick_params(labelbottom=False)
             axes[-1].set_xlabel("시간 [s]")
         self.fig.tight_layout()
+        if overlay:
+            self._split_axes, self._split_nos = [], []
+        else:
+            self._split_axes = [self._axes_by_no[no] for no in nos]
+            self._split_nos = list(nos)
         self.plot_msg.set(("그릴 수 없음: " + "; ".join(errs)) if errs else
                           f"{len(keys)}개 채널, Y축 {len(nos)}개 (노란 영역 = 저장 구간)")
         self.canvas.draw_idle()
