@@ -183,3 +183,55 @@ def test_envelope_keeps_peaks():
     y[54_321] = 7.0
     et, ey = core.envelope(t, y, 1000)
     assert len(et) <= 1000 and ey.max() == 7.0
+
+
+@pytest.fixture
+def staggered(tmp_path):
+    """채널마다 값이 있는 구간이 다른 파일: a 0~10 s, b 2~8 s (둘 다 100 Hz)."""
+    from asammdf import MDF, Signal
+
+    ta = np.round(np.arange(0, 10.001, 0.01), 6)
+    tb = np.round(np.arange(2, 8.001, 0.01), 6)
+    m = MDF()
+    m.append([Signal(ta, ta, name="a", unit="s")])
+    m.append([Signal(tb * 10, tb, name="b")])
+    p = tmp_path / "s.mf4"
+    m.save(p, overwrite=True)
+    m.close()
+    mdf = core.open_mdf(p)
+    yield mdf, core.scan_mdf(mdf, p)
+    mdf.close()
+
+
+def _rows(path):
+    return [ln.split(",") for ln in Path(path).read_text(encoding="utf-8-sig").splitlines()[1:]]
+
+
+def test_trim_common_and_zero_offset(staggered, tmp_path):
+    mdf, info = staggered
+    assert core.common_range(info.channels) == pytest.approx((2, 8))
+    assert core.effective_range(info.channels, 0, 10, True) == pytest.approx((2, 8))
+    assert core.effective_range(info.channels, 3, 10, True) == pytest.approx((3, 8))
+    out = tmp_path / "o.csv"
+    # 잘라내기 없음: 앞/뒤에 b 가 빈 칸
+    core.export_csv(mdf, info.channels, out, core.CsvOptions())
+    rows = _rows(out)
+    assert rows[0][2] == "" and rows[-1][2] == ""
+    # 잘라내기 + 0 s 시작: 빈 칸 없고 첫 행 0 s, 원래 2 s 의 값
+    for rate in (None, 10):
+        r = core.export_csv(mdf, info.channels, out,
+                            core.CsvOptions(rate=rate, trim_common=True, time_from_zero=True))
+        rows = _rows(out)
+        assert all(c != "" for row in rows for c in row)
+        assert float(rows[0][0]) == 0 and float(rows[0][1]) == pytest.approx(2)
+        assert float(rows[-1][0]) == pytest.approx(6) and float(rows[-1][1]) == pytest.approx(8)
+        assert r.notes
+
+
+def test_manual_time_offset(staggered, tmp_path):
+    mdf, info = staggered
+    out = tmp_path / "o.csv"
+    core.export_csv(mdf, info.channels[:1], out, core.CsvOptions(t_start=5, t_end=6, rate=10, time_offset=5))
+    rows = _rows(out)
+    assert float(rows[0][0]) == 0 and float(rows[0][1]) == pytest.approx(5)
+    assert float(rows[-1][0]) == pytest.approx(1)

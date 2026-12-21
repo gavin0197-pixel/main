@@ -245,6 +245,22 @@ def envelope(t: np.ndarray, y: np.ndarray, max_points: int = 4000) -> tuple[np.n
     return out_t, out_y
 
 
+MAX_Y_AXES = 3
+
+
+def pick_axis(unit: str, others: dict[str, tuple[str, int]]) -> int:
+    """미리보기 Y축 자동 배정: 같은 단위가 이미 있으면 그 축, 없으면 안 쓰는 축, 다 쓰면 마지막 축.
+    others: {채널 키: (단위, 축 번호)}"""
+    for u, a in others.values():
+        if u == unit:
+            return a
+    used = {a for _, a in others.values()}
+    for a in range(1, MAX_Y_AXES + 1):
+        if a not in used:
+            return a
+    return MAX_Y_AXES
+
+
 def time_grid(t_start: float, t_end: float, rate: float) -> np.ndarray:
     if rate <= 0:
         raise ValueError("샘플레이트는 0보다 커야 합니다")
@@ -272,6 +288,28 @@ def estimate_rows(
         if hi >= lo:
             best = max(best, int((hi - lo) / dur * (ch.samples - 1)) + 1)
     return best
+
+
+def common_range(channels: Sequence[ChannelInfo]) -> tuple[float, float] | None:
+    """선택한 채널 모두에 값이 있는 시간 구간 (가장 늦은 시작 ~ 가장 이른 끝). 없으면 None."""
+    chs = [c for c in channels if c.samples > 0]
+    if not chs:
+        return None
+    lo, hi = max(c.t_start for c in chs), min(c.t_end for c in chs)
+    return (lo, hi) if hi >= lo else None
+
+
+def effective_range(
+    channels: Sequence[ChannelInfo], t_start: float, t_end: float, trim_common: bool
+) -> tuple[float, float] | None:
+    """사용자 시간 범위에 '값 없는 구간 잘라내기'를 적용한 실제 저장 구간."""
+    if not trim_common:
+        return (t_start, t_end) if t_end >= t_start else None
+    cr = common_range(channels)
+    if cr is None:
+        return None
+    lo, hi = max(t_start, cr[0]), min(t_end, cr[1])
+    return (lo, hi) if hi >= lo else None
 
 
 def estimate_csv_bytes(n_rows: int, n_channels: int, bytes_per_value: int = 12) -> int:
@@ -313,7 +351,9 @@ class CsvOptions:
     t_start: float | None = None
     t_end: float | None = None
     rate: float | None = None          # None = 원본 샘플
-    time_from_zero: bool = False
+    time_from_zero: bool = False       # 첫 행 시간을 0 s로
+    time_offset: float = 0.0           # time_from_zero 가 아닐 때: 저장 시간 = 원본 시간 − time_offset
+    trim_common: bool = False          # 모든 채널에 값이 있는 구간만 저장 (값 없는 앞/뒤 구간 잘라냄)
     header: str = HEADER_NAME_UNIT
     delimiter: str = ","
     decimal: str = "."
@@ -391,14 +431,27 @@ def export_csv(
     # 2) 시간축 결정
     lo = min((t[0] for _, t, _ in loaded if len(t)), default=0.0)
     hi = max((t[-1] for _, t, _ in loaded if len(t)), default=0.0)
+    if opt.trim_common:
+        with_data = [t for _, t, _ in loaded if len(t)]
+        if not with_data:
+            raise ValueError("선택한 시간 범위에 데이터가 없습니다")
+        c_lo, c_hi = max(t[0] for t in with_data), min(t[-1] for t in with_data)
+        if len(with_data) < len(loaded) or c_hi < c_lo:
+            raise ValueError("선택한 채널 모두에 값이 있는 구간이 없습니다. '값 없는 구간 잘라내기'를 끄거나 채널을 바꾸세요.")
+        if c_lo > lo or c_hi < hi:
+            notes.append(f"값이 없는 앞/뒤 구간을 잘라 {c_lo:g} ~ {c_hi:g} s 구간만 저장했습니다.")
+        lo, hi = c_lo, c_hi
     if opt.rate:
-        start = t0 if t0 is not None else lo
-        stop = t1 if t1 is not None else hi
+        # 잘라내기를 켜면 공통 구간, 아니면 사용자가 지정한 범위(없으면 데이터 전체)
+        start = lo if (t0 is None or opt.trim_common) else t0
+        stop = hi if (t1 is None or opt.trim_common) else t1
         grid = time_grid(start, stop, opt.rate)
     else:
         groups = {ch.group for ch, _, _ in loaded}
         # 가장 샘플이 많은(빠른) 채널의 시간축을 사용
         ch_best, grid, _ = max(loaded, key=lambda x: len(x[1]))
+        if opt.trim_common:
+            grid = grid[(grid >= lo) & (grid <= hi)]
         if len(groups) > 1:
             notes.append(
                 f"선택한 채널들의 시간축이 서로 달라서 가장 빠른 채널({ch_best.name})의 시간축에 맞춰 보간했습니다."
@@ -415,7 +468,12 @@ def export_csv(
     else:
         header = [opt.time_name] + names
     unit_row = ["s"] + [c.unit for c in chs] if opt.header == HEADER_UNIT_ROW else None
-    time_col = grid - grid[0] if (opt.time_from_zero and len(grid)) else grid
+    if opt.time_from_zero and len(grid):
+        time_col = grid - grid[0]
+    elif opt.time_offset:
+        time_col = grid - opt.time_offset
+    else:
+        time_col = grid
 
     # 3) 쓰기 (덩어리 단위)
     n = len(grid)

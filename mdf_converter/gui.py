@@ -19,6 +19,9 @@ from matplotlib.figure import Figure  # noqa: E402
 from . import APP_NAME, __version__, core  # noqa: E402
 
 CHECK_ON, CHECK_OFF = "☑", "☐"
+PLOT_SPLIT = "Y축별로 위아래로 나누기"
+PLOT_OVERLAY = "한 그래프에 겹치기 (Y축 왼쪽·오른쪽)"
+AXIS_COLORS = ("#1f4e9c", "#b03a2e", "#1e7b34")
 
 
 def _setup_fonts() -> None:
@@ -113,6 +116,7 @@ class MdfToCsvTab(ttk.Frame):
         self.preview: dict[str, bool] = {}
         self.by_iid: dict[str, core.ChannelInfo] = {}
         self.cache: dict[str, tuple] = {}
+        self.yaxis: dict[str, int] = {}
         self._build()
 
     # ── 화면 구성 ──
@@ -149,13 +153,13 @@ class MdfToCsvTab(ttk.Frame):
         self.search_var.trace_add("write", lambda *_: self.fill_tree())
         ttk.Entry(srow, textvariable=self.search_var).pack(side="left", fill="x", expand=True, padx=4)
 
-        cols = ("x", "p", "name", "unit", "group", "samples", "rate")
+        cols = ("x", "p", "y", "name", "unit", "group", "samples", "rate")
         tf = ttk.Frame(left)
         tf.pack(fill="both", expand=True, pady=4)
         self.tree = ttk.Treeview(tf, columns=cols, show="headings", selectmode="extended")
-        heads = {"x": "추출", "p": "미리보기", "name": "채널", "unit": "단위", "group": "그룹",
+        heads = {"x": "추출", "p": "미리보기", "y": "Y축", "name": "채널", "unit": "단위", "group": "그룹",
                  "samples": "샘플 수", "rate": "샘플 간격"}
-        widths = {"x": 44, "p": 64, "name": 220, "unit": 60, "group": 44, "samples": 80, "rate": 112}
+        widths = {"x": 44, "p": 64, "y": 40, "name": 200, "unit": 60, "group": 44, "samples": 80, "rate": 112}
         for c in cols:
             self.tree.heading(c, text=heads[c])
             self.tree.column(c, width=widths[c], anchor="w" if c in ("name", "unit") else "center",
@@ -175,7 +179,13 @@ class MdfToCsvTab(ttk.Frame):
         ttk.Button(brow, text="선택 행 추출 ☑/☐ (Space)", command=lambda: self.toggle_selected("x")).pack(side="left")
         ttk.Button(brow, text="선택 행 미리보기 (Enter)", command=lambda: self.toggle_selected("p")).pack(side="left", padx=4)
         ttk.Button(brow, text="미리보기 모두 끄기", command=self.clear_preview).pack(side="left")
-        ttk.Label(left, text="체크 칸을 클릭하면 켜고 끕니다. 머리글(추출/미리보기)을 누르면 보이는 채널 전체를 켜고 끕니다.",
+        brow2 = ttk.Frame(left)
+        brow2.pack(fill="x", pady=(4, 0))
+        ttk.Label(brow2, text="선택 행 Y축:").pack(side="left")
+        for a in range(1, core.MAX_Y_AXES + 1):
+            ttk.Button(brow2, text=f"Y{a}", width=4, command=lambda a=a: self.set_selected_axis(a)).pack(side="left", padx=1)
+        ttk.Label(left, text="체크 칸을 클릭하면 켜고 끕니다. 머리글(추출/미리보기)을 누르면 보이는 채널 전체를 켜고 끕니다. "
+                             "Y축 칸을 누르면 Y1→Y2→Y3 (처음엔 단위가 같은 채널끼리 같은 축).",
                   foreground="#666", wraplength=520).pack(fill="x", pady=(4, 0))
 
         # 오른쪽: 그래프
@@ -183,9 +193,12 @@ class MdfToCsvTab(ttk.Frame):
         pane.add(right, weight=3)
         prow = ttk.Frame(right)
         prow.pack(fill="x")
-        self.overlay_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(prow, text="한 그래프에 겹쳐 그리기", variable=self.overlay_var,
-                        command=self.redraw).pack(side="left")
+        ttk.Label(prow, text="그래프:").pack(side="left")
+        self.plot_mode = tk.StringVar(value=PLOT_SPLIT)
+        cb = ttk.Combobox(prow, textvariable=self.plot_mode, state="readonly", width=30,
+                          values=[PLOT_SPLIT, PLOT_OVERLAY])
+        cb.pack(side="left", padx=4)
+        cb.bind("<<ComboboxSelected>>", lambda e: self._draw())
         self.plot_msg = tk.StringVar()
         ttk.Label(prow, textvariable=self.plot_msg, foreground="#666").pack(side="left", padx=8)
         self.fig = Figure(figsize=(6, 4), dpi=96)
@@ -193,7 +206,32 @@ class MdfToCsvTab(ttk.Frame):
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
         tb = NavigationToolbar2Tk(self.canvas, right, pack_toolbar=False)
         tb.update()
-        tb.pack(fill="x")
+        yf = ttk.Frame(right)
+        # 그래프가 공간을 먼저 차지해도 툴바·Y 범위 칸이 보이도록 아래쪽부터 배치
+        yf.pack(side="bottom", fill="x", pady=(2, 0), before=self.canvas.get_tk_widget())
+        tb.pack(side="bottom", fill="x", before=self.canvas.get_tk_widget())
+        self.ylim_vars: list[tuple[tk.StringVar, tk.StringVar]] = []
+        self.yname_vars: list[tk.StringVar] = []
+        for a in range(core.MAX_Y_AXES):
+            row = ttk.Frame(yf)
+            row.pack(fill="x")
+            ttk.Label(row, text=f"Y{a + 1} 범위:", foreground=AXIS_COLORS[a]).pack(side="left")
+            lo, hi = tk.StringVar(), tk.StringVar()
+            for var, w in ((lo, "최소"), (hi, "최대")):
+                e = ttk.Entry(row, textvariable=var, width=9)
+                e.pack(side="left", padx=2)
+                e.bind("<Return>", lambda ev: self._draw())
+                e.bind("<FocusOut>", lambda ev: self._draw())
+                if w == "최소":
+                    ttk.Label(row, text="~").pack(side="left")
+            ttk.Button(row, text="자동", width=5,
+                       command=lambda lo=lo, hi=hi: (lo.set(""), hi.set(""), self._draw())).pack(side="left", padx=2)
+            nv = tk.StringVar()
+            ttk.Label(row, textvariable=nv, foreground="#666").pack(side="left", padx=4)
+            self.ylim_vars.append((lo, hi))
+            self.yname_vars.append(nv)
+        ttk.Button(yf, text="현재 그래프의 Y 범위 채우기", command=self.ylim_from_plot).pack(anchor="w", pady=(2, 0))
+        self._axes_by_no: dict[int, object] = {}
         self.redraw()
 
         # 아래: 옵션
@@ -209,10 +247,27 @@ class MdfToCsvTab(ttk.Frame):
         ttk.Entry(r1, textvariable=self.t1_var, width=12).pack(side="left", padx=2)
         ttk.Button(r1, text="전체", command=self.full_range).pack(side="left", padx=2)
         ttk.Button(r1, text="그래프 현재 보기 범위 사용", command=self.range_from_plot).pack(side="left", padx=2)
-        self.zero_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(r1, text="시간을 0초부터 시작", variable=self.zero_var).pack(side="left", padx=12)
         for v in (self.t0_var, self.t1_var):
             v.trace_add("write", lambda *_: (self.update_estimate(), self.redraw_light()))
+
+        r1b = ttk.Frame(opt)
+        r1b.pack(fill="x", pady=(4, 0))
+        ttk.Label(r1b, text="시간축:").pack(side="left")
+        self.tmode_var = tk.StringVar(value="orig")
+        ttk.Radiobutton(r1b, text="원본 시간", value="orig", variable=self.tmode_var).pack(side="left")
+        ttk.Radiobutton(r1b, text="첫 행 = 0 s", value="zero", variable=self.tmode_var).pack(side="left", padx=(8, 0))
+        ttk.Radiobutton(r1b, text="직접 오프셋: 시간 −", value="manual", variable=self.tmode_var).pack(side="left", padx=(8, 2))
+        self.toff_var = tk.StringVar(value="0")
+        ttk.Entry(r1b, textvariable=self.toff_var, width=10).pack(side="left")
+        ttk.Label(r1b, text="s").pack(side="left", padx=(2, 16))
+        self.toff_var.trace_add("write", lambda *_: (self.tmode_var.set("manual"), self.update_estimate()))
+        self.tmode_var.trace_add("write", lambda *_: self.update_estimate())
+        self.trim_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(r1b, text="값 없는 앞/뒤 구간 잘라내기 (체크한 채널 모두에 값이 있는 구간만)",
+                        variable=self.trim_var, command=lambda: (self.update_estimate(), self.redraw_light())
+                        ).pack(side="left")
+        self.time_note = tk.StringVar()
+        ttk.Label(opt, textvariable=self.time_note, foreground="#666").pack(fill="x", padx=(56, 0))
 
         r2 = ttk.Frame(opt)
         r2.pack(fill="x", pady=4)
@@ -293,6 +348,7 @@ class MdfToCsvTab(ttk.Frame):
             self.by_iid = {f"{c.group}:{c.index}": c for c in self.info.channels}
             self.extract = {k: False for k in self.by_iid}
             self.preview = {k: False for k in self.by_iid}
+            self.yaxis = {}
             self.show_info()
             self.rate_mode.set("orig")
             self.full_range()
@@ -347,6 +403,7 @@ class MdfToCsvTab(ttk.Frame):
         return (
             CHECK_ON if self.extract[iid] else CHECK_OFF,
             CHECK_ON if self.preview[iid] else CHECK_OFF,
+            f"Y{self.yaxis[iid]}" if self.preview[iid] and iid in self.yaxis else "",
             c.name, c.unit, c.group, f"{c.samples:,}", core.fmt_rate_interval(c.rate),
         )
 
@@ -360,10 +417,19 @@ class MdfToCsvTab(ttk.Frame):
             return None
         iid = self.tree.identify_row(ev.y)
         col = self.tree.identify_column(ev.x)
-        if not iid or col not in ("#1", "#2"):
+        if not iid or col not in ("#1", "#2", "#3"):
             return None
+        if col == "#3":  # Y축 칸: Y1 → Y2 → Y3 → Y1 (미리보기 중인 채널만)
+            if not self.preview[iid]:
+                return "break"
+            self.yaxis[iid] = self.yaxis.get(iid, 1) % core.MAX_Y_AXES + 1
+            self._refresh_rows([iid])
+            self._draw()
+            return "break"
         target = self.extract if col == "#1" else self.preview
         target[iid] = not target[iid]
+        if col == "#2":
+            self._assign_axes([iid])
         self._refresh_rows([iid])
         if col == "#1":
             self.update_estimate()
@@ -379,6 +445,8 @@ class MdfToCsvTab(ttk.Frame):
         new = not all(target[i] for i in sel)
         for i in sel:
             target[i] = new
+        if which == "p":
+            self._assign_axes(sel)
         self._refresh_rows(sel)
         self.update_estimate() if which == "x" else self.redraw()
 
@@ -393,8 +461,26 @@ class MdfToCsvTab(ttk.Frame):
         new = not all(target[i] for i in vis)
         for i in vis:
             target[i] = new
+        if which == "p":
+            self._assign_axes(vis)
         self._refresh_rows(vis)
         self.update_estimate() if which == "x" else self.redraw()
+
+    def _assign_axes(self, iids) -> None:
+        """새로 미리보기를 켠 채널을 단위가 같은 채널의 Y축에, 없으면 비어 있는 축에 배정."""
+        for iid in iids:
+            if not self.preview[iid]:
+                continue
+            others = {k: self.yaxis[k] for k, v in self.preview.items() if v and k != iid and k in self.yaxis}
+            self.yaxis[iid] = core.pick_axis(self.by_iid[iid].unit,
+                                             {k: (self.by_iid[k].unit, a) for k, a in others.items()})
+
+    def set_selected_axis(self, axis: int) -> None:
+        sel = [i for i in self.tree.selection() if self.preview.get(i)]
+        for i in sel:
+            self.yaxis[i] = axis
+        self._refresh_rows(sel)
+        self._draw()
 
     def clear_preview(self) -> None:
         for k in self.preview:
@@ -416,6 +502,12 @@ class MdfToCsvTab(ttk.Frame):
             lo, hi = max(lo, self.info.t_start), min(hi, self.info.t_end)
         self.t0_var.set(f"{lo:.6g}")
         self.t1_var.set(f"{hi:.6g}")
+
+    def get_time_offset(self) -> float:
+        if self.tmode_var.get() != "manual":
+            return 0.0
+        v = _float(self.toff_var.get())
+        return v or 0.0
 
     def get_range(self) -> tuple[float | None, float | None]:
         return _float(self.t0_var.get()), _float(self.t1_var.get())
@@ -489,9 +581,22 @@ class MdfToCsvTab(ttk.Frame):
             t0, t1 = self.get_range()
             t0 = self.info.t_start if t0 is None else t0
             t1 = self.info.t_end if t1 is None else t1
+            toff = self.get_time_offset()
         except ValueError:
-            self.est_var.set("시간 범위를 확인하세요")
+            self.est_var.set("시간 범위/오프셋을 확인하세요")
             return
+        rng = core.effective_range(chs, t0, t1, self.trim_var.get())
+        if rng is None:
+            self.time_note.set("⚠ 체크한 채널 모두에 값이 있는 구간이 없습니다" if self.trim_var.get() else "")
+            self.est_var.set("")
+            return
+        t0, t1 = rng
+        mode = self.tmode_var.get()
+        shift = t0 if mode == "zero" else (toff if mode == "manual" else 0.0)
+        self.time_note.set(
+            f"저장 구간: 원본 {t0:g} ~ {t1:g} s"
+            + (f"  →  CSV 시간 {t0 - shift:g} ~ {t1 - shift:g} s" if shift else "")
+        )
         try:
             rate = self.get_rate()
         except ValueError as e:
@@ -554,9 +659,26 @@ class MdfToCsvTab(ttk.Frame):
         if not self.worker.run(job, done, self._error, self._progress):
             self.plot_msg.set("")
 
+    def ylim_from_plot(self) -> None:
+        """툴바로 확대한 뒤 누르면 각 Y축의 현재 범위를 칸에 채움."""
+        for no, ax in self._axes_by_no.items():
+            lo, hi = ax.get_ylim()
+            self.ylim_vars[no - 1][0].set(f"{lo:.6g}")
+            self.ylim_vars[no - 1][1].set(f"{hi:.6g}")
+
+    def _ylim(self, no: int) -> tuple[float | None, float | None]:
+        lo_v, hi_v = self.ylim_vars[no - 1]
+        try:
+            return _float(lo_v.get()), _float(hi_v.get())
+        except ValueError:
+            return None, None
+
     def _draw(self) -> None:
         self.fig.clear()
+        self._axes_by_no = {}
         keys = [k for k, v in self.preview.items() if v] if self.info else []
+        for nv in getattr(self, "yname_vars", []):
+            nv.set("")
         if not keys:
             ax = self.fig.add_subplot(111)
             ax.text(0.5, 0.5, "미리보기 칸을 체크하면 여기에 그려집니다", ha="center", va="center",
@@ -566,46 +688,101 @@ class MdfToCsvTab(ttk.Frame):
             self.plot_msg.set("")
             self.canvas.draw_idle()
             return
+        for k in keys:
+            if k not in self.yaxis:
+                self._assign_axes([k])
+        groups: dict[int, list[str]] = {}
+        for k in keys:
+            groups.setdefault(self.yaxis[k], []).append(k)
+        nos = sorted(groups)
+        overlay = self.plot_mode.get() == PLOT_OVERLAY or len(nos) == 1
+
+        # 축 만들기
+        if overlay:
+            host = self.fig.add_subplot(111)
+            self._axes_by_no[nos[0]] = host
+            for n, no in enumerate(nos[1:], start=1):
+                tw = host.twinx()
+                if n == 2:  # 세 번째 축은 오른쪽으로 조금 떨어뜨림
+                    tw.spines["right"].set_position(("axes", 1.12))
+                self._axes_by_no[no] = tw
+            x_axes = [host]
+        else:
+            first = None
+            for i, no in enumerate(nos):
+                ax = self.fig.add_subplot(len(nos), 1, i + 1, sharex=first)
+                first = first or ax
+                self._axes_by_no[no] = ax
+            x_axes = list(self._axes_by_no.values())
+
+        errs = []
+        handles = []
+        color_i = 0
+        palette = matplotlib.rcParams["axes.prop_cycle"].by_key()["color"]
+        for no in nos:
+            ax = self._axes_by_no[no]
+            units = []
+            for k in groups[no]:
+                c = self.by_iid[k]
+                data = self.cache.get(k)
+                if data is None:
+                    continue
+                if isinstance(data[0], str):
+                    errs.append(f"{c.name}: {data[1]}")
+                    continue
+                (ln,) = ax.plot(data[0], data[1], lw=0.8, label=f"{c.label}  (Y{no})",
+                                color=palette[color_i % len(palette)])
+                color_i += 1
+                handles.append(ln)
+                if c.unit and c.unit not in units:
+                    units.append(c.unit)
+            ax.set_ylabel(f"Y{no}" + (f" [{', '.join(units)}]" if units else ""), color=AXIS_COLORS[no - 1], fontsize=8)
+            ax.tick_params(axis="y", labelsize=7, colors=AXIS_COLORS[no - 1])
+            lo, hi = self._ylim(no)
+            if lo is not None or hi is not None:
+                cur = ax.get_ylim()
+                ax.set_ylim(lo if lo is not None else cur[0], hi if hi is not None else cur[1])
+            names = ", ".join(self.by_iid[k].name for k in groups[no])
+            self.yname_vars[no - 1].set(names if len(names) < 60 else names[:57] + "...")
+            if not overlay:
+                ax.legend(fontsize=7, loc="upper right")
+                ax.grid(True, alpha=0.3)
+
+        rng = self._shade_range(keys)
+        if rng:
+            for ax in x_axes:
+                ax.axvspan(rng[0], rng[1], color="#ffcc00", alpha=0.18, lw=0)
+        if overlay:
+            host = self._axes_by_no[nos[0]]
+            host.grid(True, alpha=0.3)
+            # 범례는 맨 위 축에 (다른 축의 선이 범례를 가리지 않게)
+            self._axes_by_no[nos[-1]].legend(handles=handles, fontsize=7, loc="upper right", framealpha=0.9)
+            host.set_xlabel("시간 [s]")
+        else:
+            axes = [self._axes_by_no[no] for no in nos]
+            for ax in axes[:-1]:
+                ax.tick_params(labelbottom=False)
+            axes[-1].set_xlabel("시간 [s]")
+        self.fig.tight_layout()
+        self.plot_msg.set(("그릴 수 없음: " + "; ".join(errs)) if errs else
+                          f"{len(keys)}개 채널, Y축 {len(nos)}개 (노란 영역 = 저장 구간)")
+        self.canvas.draw_idle()
+
+    def _shade_range(self, preview_keys) -> tuple[float, float] | None:
+        """추출(저장) 구간 — 전체가 아니면 노랗게 표시."""
+        if not self.info:
+            return None
         try:
             t0, t1 = self.get_range()
         except ValueError:
-            t0 = t1 = None
-        overlay = self.overlay_var.get() or len(keys) == 1
-        errs = []
-        if overlay:
-            axes = [self.fig.add_subplot(111)] * len(keys)
-        else:
-            axes = []
-            for i in range(len(keys)):
-                axes.append(self.fig.add_subplot(len(keys), 1, i + 1, sharex=axes[0] if axes else None))
-        for ax, k in zip(axes, keys):
-            c = self.by_iid[k]
-            data = self.cache.get(k)
-            if data is None:
-                continue
-            if isinstance(data[0], str):
-                errs.append(f"{c.name}: {data[1]}")
-                continue
-            ax.plot(data[0], data[1], lw=0.8, label=c.label)
-            if not overlay:
-                ax.set_ylabel(c.label, fontsize=8, rotation=0, ha="right", va="center")
-                ax.tick_params(labelsize=7)
-        if self.info and t0 is not None and t1 is not None and (t0 > self.info.t_start or t1 < self.info.t_end):
-            for ax in set(axes):
-                ax.axvspan(t0, t1, color="#ffcc00", alpha=0.18, lw=0)
-        if overlay:
-            axes[0].legend(fontsize=8, loc="upper right")
-            axes[0].grid(True, alpha=0.3)
-        else:
-            for ax in axes:
-                ax.grid(True, alpha=0.3)
-            for ax in axes[:-1]:
-                ax.tick_params(labelbottom=False)
-        axes[-1].set_xlabel("시간 [s]")
-        self.fig.tight_layout()
-        self.plot_msg.set(("그릴 수 없음: " + "; ".join(errs)) if errs else
-                          f"{len(keys)}개 채널 (노란 영역 = 추출 범위)")
-        self.canvas.draw_idle()
+            return None
+        t0 = self.info.t_start if t0 is None else t0
+        t1 = self.info.t_end if t1 is None else t1
+        chs = self.selected_channels()
+        rng = core.effective_range(chs, t0, t1, self.trim_var.get()) if chs else (t0, t1)
+        if rng is None or (rng[0] <= self.info.t_start and rng[1] >= self.info.t_end):
+            return None
+        return rng
 
     # ── 저장 ──
     def export(self) -> None:
@@ -636,7 +813,13 @@ class MdfToCsvTab(ttk.Frame):
         )
         if not out:
             return
-        opt = core.CsvOptions(t_start=t0, t_end=t1, rate=rate, time_from_zero=self.zero_var.get(),
+        try:
+            toff = self.get_time_offset()
+        except ValueError:
+            messagebox.showerror(APP_NAME, "시간 오프셋을 숫자로 입력하세요.")
+            return
+        opt = core.CsvOptions(t_start=t0, t_end=t1, rate=rate, time_from_zero=self.tmode_var.get() == "zero",
+                              time_offset=toff, trim_common=self.trim_var.get(),
                               header=header, delimiter=delim, decimal=dec)
         self.export_btn.state(["disabled"])
 
