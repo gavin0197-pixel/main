@@ -65,6 +65,11 @@ def main() -> None:
         "--hidden-import", "PIL._tkinter_finder",  # 그래프 도구 모음 아이콘 (없으면 시작 시 오류)
         str(ROOT / "run_mdf.py"),
     ]
+    assets = ROOT / "mdf_converter" / "assets"
+    if (assets / "icon.ico").exists():  # scripts/make_mdf_icon.py 로 생성
+        sep = ";" if sys.platform == "win32" else ":"
+        cmd[-1:-1] = ["--icon", str(assets / "icon.ico"),
+                      "--add-data", f"{assets}{sep}mdf_converter/assets"]
     if sys.platform == "win32":
         cmd[-1:-1] = ["--version-file", str(vfile)]
     print(" ".join(cmd))

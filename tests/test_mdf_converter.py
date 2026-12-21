@@ -40,8 +40,27 @@ def test_scan(mf4):
     _, info = mf4
     assert [(c.name, c.group, c.unit, c.samples) for c in info.channels] == [
         ("a", 0, "V", 10000), ("cnt", 0, "", 10000), ("a", 1, "km/h", 100)]
-    assert info.channels[0].rate == pytest.approx(1000)
+    assert info.channels[0].rate == 1000 and info.channels[2].rate == 10
     assert info.t_start == 0 and info.t_end == pytest.approx(9.999)
+    assert [(g.group, g.n_channels, g.samples, g.rate) for g in info.groups] == [(0, 2, 10000, 1000), (1, 1, 100, 10)]
+    assert info.file_size > 0
+    assert core.max_rate(info.channels) == 1000 and core.fmt_rate(1000.0) == "1000"
+
+
+def test_rate_choices_only_lower():
+    assert core.rate_choices(1000)[0] == 500
+    assert all(r < 10 for r in core.rate_choices(10))
+    assert core.rate_choices(0) == []
+
+
+def test_export_rejects_rate_not_lower_than_original(mf4, tmp_path):
+    mdf, info = mf4
+    for bad in (1000, 2000):
+        with pytest.raises(ValueError, match="원본"):
+            core.export_csv(mdf, info.channels, tmp_path / "o.csv", core.CsvOptions(rate=bad))
+    # 10 Hz 채널만 고르면 원본은 10 Hz → 20 Hz 는 안 됨
+    with pytest.raises(ValueError, match="원본"):
+        core.export_csv(mdf, info.channels[2:], tmp_path / "o.csv", core.CsvOptions(rate=20))
 
 
 def test_export_resampled_range(mf4, tmp_path):

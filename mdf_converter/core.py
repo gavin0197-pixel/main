@@ -39,6 +39,7 @@ class ChannelInfo:
     t_start: float
     t_end: float
     comment: str = ""
+    sample_rate: float = 0.0  # 원본 샘플레이트 [Hz] (시간 간격의 중앙값으로 계산)
 
     @property
     def key(self) -> tuple[str, int, int]:
@@ -46,13 +47,26 @@ class ChannelInfo:
 
     @property
     def rate(self) -> float:
-        """평균 샘플레이트 [Hz] (샘플이 2개 미만이면 0)."""
+        """원본 샘플레이트 [Hz] (샘플이 2개 미만이면 0)."""
+        if self.sample_rate > 0:
+            return self.sample_rate
         dur = self.t_end - self.t_start
         return (self.samples - 1) / dur if self.samples > 1 and dur > 0 else 0.0
 
     @property
     def label(self) -> str:
         return f"{self.name} [{self.unit}]" if self.unit else self.name
+
+
+@dataclass
+class GroupInfo:
+    group: int
+    name: str
+    n_channels: int
+    samples: int
+    t_start: float
+    t_end: float
+    rate: float
 
 
 @dataclass
@@ -63,6 +77,8 @@ class MdfInfo:
     channels: list[ChannelInfo]
     t_start: float
     t_end: float
+    groups: list[GroupInfo] = field(default_factory=list)
+    file_size: int = 0
 
     @property
     def duration(self) -> float:
@@ -75,9 +91,23 @@ def open_mdf(path: str | Path):
     return MDF(str(path))
 
 
+def _median_rate(t: np.ndarray) -> float:
+    if len(t) < 2:
+        return 0.0
+    d = np.diff(np.asarray(t, dtype=float))
+    d = d[d > 0]
+    if not len(d):
+        return 0.0
+    rate = 1.0 / float(np.median(d))
+    # 1000.0000002 같은 부동소수 오차는 정수로 정리
+    r = round(rate)
+    return float(r) if r and abs(rate - r) < 1e-6 * rate else rate
+
+
 def scan_mdf(mdf, path: str | Path = "", progress: Progress = None) -> MdfInfo:
-    """채널 목록과 각 채널 그룹의 시간 범위를 읽습니다 (데이터는 시간축만 읽음)."""
+    """채널 목록과 각 채널 그룹의 시간 범위·샘플레이트를 읽습니다 (데이터는 시간축만 읽음)."""
     channels: list[ChannelInfo] = []
+    groups: list[GroupInfo] = []
     n_groups = len(mdf.groups)
     t_min, t_max = math.inf, -math.inf
     for g, grp in enumerate(mdf.groups):
@@ -87,14 +117,15 @@ def scan_mdf(mdf, path: str | Path = "", progress: Progress = None) -> MdfInfo:
             cycles = int(grp.channel_group.cycles_nr)
         except Exception:
             cycles = 0
+        ts = te = rate = 0.0
         if cycles > 0:
             try:
                 t = mdf.get_master(g)
-                ts, te = (float(t[0]), float(t[-1])) if len(t) else (0.0, 0.0)
+                if len(t):
+                    ts, te = float(t[0]), float(t[-1])
+                    rate = _median_rate(t)
             except Exception:
-                ts, te = 0.0, 0.0
-        else:
-            ts, te = 0.0, 0.0
+                pass
         if cycles > 0:
             t_min, t_max = min(t_min, ts), max(t_max, te)
         for i, ch in enumerate(grp.channels):
@@ -104,7 +135,13 @@ def scan_mdf(mdf, path: str | Path = "", progress: Progress = None) -> MdfInfo:
             unit = getattr(ch, "unit", "") or ""
             # 구조체(바이트 배열 컨테이너) 등 자식 채널을 가진 컴포지트는 그대로 둠 (값이 아닌 채널은 추출 시 건너뜀)
             comment = getattr(ch, "comment", "") or ""
-            channels.append(ChannelInfo(name, g, i, str(unit), cycles, ts, te, str(comment)))
+            channels.append(ChannelInfo(name, g, i, str(unit), cycles, ts, te, str(comment), rate))
+        try:
+            acq = str(getattr(grp.channel_group, "acq_name", "") or "")
+        except Exception:
+            acq = ""
+        n_ch = len(grp.channels) - (1 if master_idx >= 0 else 0)
+        groups.append(GroupInfo(g, acq, n_ch, cycles, ts, te, rate))
     _report(progress, 1.0, "완료")
     if not math.isfinite(t_min):
         t_min = t_max = 0.0
@@ -112,7 +149,38 @@ def scan_mdf(mdf, path: str | Path = "", progress: Progress = None) -> MdfInfo:
         start = str(mdf.start_time)
     except Exception:
         start = ""
-    return MdfInfo(Path(path), str(getattr(mdf, "version", "")), start, channels, t_min, t_max)
+    try:
+        size = Path(path).stat().st_size if path else 0
+    except OSError:
+        size = 0
+    return MdfInfo(Path(path), str(getattr(mdf, "version", "")), start, channels, t_min, t_max, groups, size)
+
+
+def fmt_rate(rate: float) -> str:
+    """샘플레이트 표시: 1000 → '1000', 0.5 → '0.5', 333.33 → '333.3'."""
+    if rate <= 0:
+        return "-"
+    if abs(rate - round(rate)) < 1e-9 * max(1.0, rate):
+        return str(int(round(rate)))
+    return f"{rate:.4g}"
+
+
+def max_rate(channels: Sequence[ChannelInfo]) -> float:
+    """선택한 채널들의 원본 샘플레이트 중 가장 높은 값 (= '원본 그대로' 저장 시 CSV 행 간격)."""
+    return max((c.rate for c in channels), default=0.0)
+
+
+NICE_RATES = (5000, 2000, 1000, 500, 200, 100, 50, 20, 10, 5, 2, 1, 0.5, 0.2, 0.1)
+
+
+def rate_choices(limit: float) -> list[float]:
+    """원본(limit)보다 낮은 샘플레이트 후보 (높은 순). 원본의 1/2, 1/5, 1/10 ... 도 포함."""
+    if limit <= 0:
+        return []
+    cands = {limit / k for k in (2, 4, 5, 10, 20, 50, 100)}
+    cands.update(r for r in NICE_RATES if r < limit * (1 - 1e-9))
+    cands = {float(fmt_rate(c)) for c in cands if c >= 0.01}
+    return sorted((c for c in cands if c < limit * (1 - 1e-9)), reverse=True)
 
 
 def load_signal(mdf, ch: ChannelInfo, t_start: float | None = None, t_end: float | None = None):
@@ -260,6 +328,14 @@ def export_csv(
         raise ValueError("끝 시간이 시작 시간보다 작습니다")
     if opt.decimal == opt.delimiter:
         raise ValueError("소수점 기호와 구분자가 같으면 안 됩니다")
+    if opt.rate is not None:
+        limit = max_rate(channels)
+        if opt.rate <= 0:
+            raise ValueError("샘플레이트는 0보다 커야 합니다")
+        if limit > 0 and opt.rate >= limit * (1 - 1e-9):
+            raise ValueError(
+                f"샘플레이트는 원본({fmt_rate(limit)} Hz)보다 낮아야 합니다. 원본 그대로 저장하려면 '원본 그대로'를 고르세요."
+            )
 
     # 1) 신호 읽기
     loaded: list[tuple[ChannelInfo, np.ndarray, np.ndarray]] = []

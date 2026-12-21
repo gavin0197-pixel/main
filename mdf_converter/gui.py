@@ -30,6 +30,17 @@ def _setup_fonts() -> None:
     matplotlib.rcParams["axes.unicode_minus"] = False
 
 
+def _hms(sec: float) -> str:
+    sec = max(0.0, sec)
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h >= 1:
+        return f"{int(h)}시간 {int(m)}분 {s:.0f}초"
+    if m >= 1:
+        return f"{int(m)}분 {s:.1f}초"
+    return f"{s:.3g}초"
+
+
 def _float(s: str) -> float | None:
     s = s.strip().replace(",", ".")
     if not s:
@@ -112,8 +123,18 @@ class MdfToCsvTab(ttk.Frame):
         self.path_var = tk.StringVar()
         ttk.Entry(top, textvariable=self.path_var).pack(side="left", fill="x", expand=True, padx=4)
         ttk.Button(top, text="열기...", command=self.browse).pack(side="left")
-        self.info_var = tk.StringVar(value="파일을 열면 채널 목록이 나옵니다.")
-        ttk.Label(self, textvariable=self.info_var, foreground="#444").pack(fill="x", pady=(4, 4))
+        infof = ttk.LabelFrame(self, text="원본 파일 정보", padding=(8, 2))
+        infof.pack(fill="x", pady=(4, 4))
+        self.info_vars: dict[str, tk.StringVar] = {}
+        fields = [("크기", "size"), ("형식", "version"), ("측정 시작", "start"),
+                  ("기록 시간", "duration"), ("채널", "channels"), ("샘플레이트", "rates")]
+        for n, (label, key) in enumerate(fields):
+            r, c = divmod(n, 3)
+            ttk.Label(infof, text=label + ":", foreground="#666").grid(row=r, column=c * 2, sticky="w", padx=(0, 4))
+            v = self.info_vars[key] = tk.StringVar(value="-")
+            ttk.Label(infof, textvariable=v).grid(row=r, column=c * 2 + 1, sticky="w", padx=(0, 24))
+        infof.columnconfigure(5, weight=1)
+        self.info_vars["size"].set("파일을 열면 정보와 채널 목록이 나옵니다.")
 
         pane = ttk.PanedWindow(self, orient="horizontal")
         pane.pack(fill="both", expand=True)
@@ -133,8 +154,8 @@ class MdfToCsvTab(ttk.Frame):
         tf.pack(fill="both", expand=True, pady=4)
         self.tree = ttk.Treeview(tf, columns=cols, show="headings", selectmode="extended")
         heads = {"x": "추출", "p": "미리보기", "name": "채널", "unit": "단위", "group": "그룹",
-                 "samples": "샘플 수", "rate": "주기(Hz)"}
-        widths = {"x": 44, "p": 64, "name": 220, "unit": 60, "group": 44, "samples": 80, "rate": 70}
+                 "samples": "샘플 수", "rate": "샘플레이트(Hz)"}
+        widths = {"x": 44, "p": 64, "name": 220, "unit": 60, "group": 44, "samples": 80, "rate": 112}
         for c in cols:
             self.tree.heading(c, text=heads[c])
             self.tree.column(c, width=widths[c], anchor="w" if c in ("name", "unit") else "center",
@@ -196,17 +217,24 @@ class MdfToCsvTab(ttk.Frame):
         r2 = ttk.Frame(opt)
         r2.pack(fill="x", pady=4)
         ttk.Label(r2, text="샘플레이트:").pack(side="left")
+        self.orig_rate_var = tk.StringVar(value="원본 - Hz")
+        ttk.Label(r2, textvariable=self.orig_rate_var, foreground="#06c").pack(side="left", padx=(2, 10))
         self.rate_mode = tk.StringVar(value="orig")
         ttk.Radiobutton(r2, text="원본 그대로", value="orig", variable=self.rate_mode,
                         command=self.update_estimate).pack(side="left")
-        ttk.Radiobutton(r2, text="리샘플", value="resample", variable=self.rate_mode,
+        ttk.Radiobutton(r2, text="낮춰서 저장 (용량 줄이기)", value="resample", variable=self.rate_mode,
                         command=self.update_estimate).pack(side="left", padx=(8, 2))
-        self.rate_var = tk.StringVar(value="100")
-        cb = ttk.Combobox(r2, textvariable=self.rate_var, width=8,
-                          values=["1", "5", "10", "20", "50", "100", "200", "500", "1000"])
-        cb.pack(side="left")
-        ttk.Label(r2, text="Hz  (실수 채널은 선형 보간, 정수 채널은 직전 값)").pack(side="left", padx=2)
-        self.rate_var.trace_add("write", lambda *_: (self.rate_mode.set("resample"), self.update_estimate()))
+        self.rate_var = tk.StringVar(value="")
+        self.rate_cb = ttk.Combobox(r2, textvariable=self.rate_var, width=8)
+        self.rate_cb.pack(side="left")
+        self.rate_cb.bind("<FocusOut>", lambda e: self._snap_rate())
+        self.rate_cb.bind("<Return>", lambda e: self._snap_rate())
+        ttk.Label(r2, text="Hz").pack(side="left", padx=2)
+        self.rate_note = tk.StringVar()
+        self.rate_note_lbl = ttk.Label(r2, textvariable=self.rate_note, foreground="#666")
+        self.rate_note_lbl.pack(side="left", padx=6)
+        self._rate_suspend = False
+        self.rate_var.trace_add("write", self._on_rate_typed)
 
         r3 = ttk.Frame(opt)
         r3.pack(fill="x")
@@ -263,11 +291,8 @@ class MdfToCsvTab(ttk.Frame):
             self.by_iid = {f"{c.group}:{c.index}": c for c in self.info.channels}
             self.extract = {k: False for k in self.by_iid}
             self.preview = {k: False for k in self.by_iid}
-            i = self.info
-            self.info_var.set(
-                f"MDF {i.version} · 채널 {len(i.channels)}개 · 그룹 {len({c.group for c in i.channels})}개 · "
-                f"시간 {i.t_start:g} ~ {i.t_end:g} s ({i.duration:g} s) · 측정 시작 {i.start_time}"
-            )
+            self.show_info()
+            self.rate_mode.set("orig")
             self.full_range()
             self.fill_tree()
             self.redraw()
@@ -275,6 +300,22 @@ class MdfToCsvTab(ttk.Frame):
             self.status.set("열기 완료")
 
         self.worker.run(job, done, self._error, self._progress)
+
+    def show_info(self) -> None:
+        i = self.info
+        v = self.info_vars
+        v["size"].set(f"{core.human_size(i.file_size)}  ({i.path.name})")
+        v["version"].set(f"MDF {i.version}")
+        v["start"].set(i.start_time.split(".")[0] if i.start_time else "-")
+        v["duration"].set(f"{_hms(i.duration)}  ({i.t_start:g} ~ {i.t_end:g} s)")
+        v["channels"].set(f"{len(i.channels)}개 (채널 그룹 {len(i.groups)}개)")
+        by_rate: dict[str, int] = {}
+        for g in i.groups:
+            if g.n_channels and g.samples:
+                k = core.fmt_rate(g.rate)
+                by_rate[k] = by_rate.get(k, 0) + g.n_channels
+        rates = sorted(by_rate.items(), key=lambda kv: -float(kv[0]) if kv[0] != "-" else 0)
+        v["rates"].set(", ".join(f"{k} Hz ({n}채널)" for k, n in rates) or "-")
 
     def _progress(self, frac: float, msg: str) -> None:
         self.pbar["value"] = frac
@@ -305,7 +346,7 @@ class MdfToCsvTab(ttk.Frame):
         return (
             CHECK_ON if self.extract[iid] else CHECK_OFF,
             CHECK_ON if self.preview[iid] else CHECK_OFF,
-            c.name, c.unit, c.group, f"{c.samples:,}", f"{c.rate:.4g}" if c.rate else "-",
+            c.name, c.unit, c.group, f"{c.samples:,}", core.fmt_rate(c.rate),
         )
 
     def _refresh_rows(self, iids) -> None:
@@ -378,19 +419,73 @@ class MdfToCsvTab(ttk.Frame):
     def get_range(self) -> tuple[float | None, float | None]:
         return _float(self.t0_var.get()), _float(self.t1_var.get())
 
+    def rate_limit(self) -> float:
+        """원본 샘플레이트: 체크한 채널 중 가장 높은 값 (체크한 채널이 없으면 파일 전체)."""
+        if not self.info:
+            return 0.0
+        return core.max_rate(self.selected_channels() or self.info.channels)
+
+    def _on_rate_typed(self, *_):
+        if self._rate_suspend:
+            return
+        self.rate_mode.set("resample")
+        self.update_estimate()
+
+    def _set_rate_text(self, text: str) -> None:
+        self._rate_suspend = True
+        self.rate_var.set(text)
+        self._rate_suspend = False
+
+    def _snap_rate(self) -> None:
+        """원본 이상 값이 입력되면 고를 수 있는 가장 높은 값으로 바꿈."""
+        limit = self.rate_limit()
+        r = None
+        try:
+            r = _float(self.rate_var.get())
+        except ValueError:
+            pass
+        choices = core.rate_choices(limit)
+        if choices and (r is None or r <= 0 or r >= limit * (1 - 1e-9)):
+            self._set_rate_text(core.fmt_rate(choices[0]))
+            self.update_estimate()
+
     def get_rate(self) -> float | None:
         if self.rate_mode.get() != "resample":
             return None
         r = _float(self.rate_var.get())
         if r is None or r <= 0:
-            raise ValueError("리샘플 주기(Hz)를 0보다 큰 숫자로 입력하세요")
+            raise ValueError("낮출 샘플레이트(Hz)를 0보다 큰 숫자로 입력하세요")
+        limit = self.rate_limit()
+        if limit > 0 and r >= limit * (1 - 1e-9):
+            raise ValueError(f"샘플레이트는 원본({core.fmt_rate(limit)} Hz)보다 낮은 값만 고를 수 있습니다.")
         return r
+
+    def update_rate_choices(self) -> None:
+        limit = self.rate_limit()
+        choices = core.rate_choices(limit)
+        self.rate_cb.configure(values=[core.fmt_rate(c) for c in choices])
+        sel = self.selected_channels()
+        self.orig_rate_var.set(
+            f"원본 {core.fmt_rate(limit)} Hz" + (" (체크한 채널 중 최고)" if sel and
+                                                len({c.rate for c in sel}) > 1 else "")
+        )
+        cur = None
+        try:
+            cur = _float(self.rate_var.get())
+        except ValueError:
+            pass
+        if choices and (cur is None or cur >= limit * (1 - 1e-9)) and self.rate_mode.get() != "resample":
+            # 기본값: 원본의 1/10 에 가장 가까운 후보
+            best = min(choices, key=lambda c: abs(c - limit / 10))
+            self._set_rate_text(core.fmt_rate(best))
 
     def selected_channels(self) -> list[core.ChannelInfo]:
         return [self.by_iid[k] for k, v in self.extract.items() if v]
 
     def update_estimate(self) -> None:
+        self.update_rate_choices()
         chs = self.selected_channels()
+        self.rate_note.set("")
         if not self.info or not chs:
             self.est_var.set("추출할 채널을 체크하세요" if self.info else "")
             return
@@ -398,14 +493,30 @@ class MdfToCsvTab(ttk.Frame):
             t0, t1 = self.get_range()
             t0 = self.info.t_start if t0 is None else t0
             t1 = self.info.t_end if t1 is None else t1
-            rate = self.get_rate()
         except ValueError:
-            self.est_var.set("입력값을 확인하세요")
+            self.est_var.set("시간 범위를 확인하세요")
+            return
+        try:
+            rate = self.get_rate()
+        except ValueError as e:
+            self.rate_note.set(str(e))
+            self.rate_note_lbl.configure(foreground="#c00")
+            self.est_var.set("")
             return
         rows = core.estimate_rows(chs, t0, t1, rate)
         size = core.estimate_csv_bytes(rows, len(chs))
-        warn = "  ⚠ 크다! 리샘플을 고려하세요" if size > 500 * 1024**2 or rows > 1_048_000 else ""
-        self.est_var.set(f"채널 {len(chs)}개 · 약 {rows:,}행 · 약 {core.human_size(size)}{warn}")
+        if rate:
+            limit = self.rate_limit()
+            self.rate_note_lbl.configure(foreground="#666")
+            slow = sorted({core.fmt_rate(c.rate) for c in chs if 0 < c.rate < rate * (1 - 1e-9)})
+            self.rate_note.set(f"원본의 1/{limit / rate:.3g}  (실수 채널은 선형 보간, 정수 채널은 직전 값)"
+                               + (f"  ※ {', '.join(slow)} Hz 채널은 값이 반복/보간됨" if slow else ""))
+            orig = core.estimate_csv_bytes(core.estimate_rows(chs, t0, t1, None), len(chs))
+            saved = f" (원본 그대로면 약 {core.human_size(orig)})"
+        else:
+            saved = ""
+        warn = "  ⚠ 크다! 샘플레이트를 낮춰 보세요" if size > 500 * 1024**2 or rows > 1_048_000 else ""
+        self.est_var.set(f"채널 {len(chs)}개 · 약 {rows:,}행 · 약 {core.human_size(size)}{saved}{warn}")
 
     # ── 그래프 ──
     def redraw_light(self) -> None:
@@ -918,6 +1029,7 @@ class App(tk.Tk):
             ttk.Style(self).theme_use("vista")
         except tk.TclError:
             pass
+        self._set_icon()
         nb = self.nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True)
         self.tab1 = MdfToCsvTab(nb, self)
@@ -925,6 +1037,19 @@ class App(tk.Tk):
         nb.add(self.tab1, text="  MDF/MF4 → CSV  ")
         nb.add(self.tab2, text="  CSV/TDMS → MF4  ")
         self.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def _set_icon(self) -> None:
+        """mdf_converter/assets/icon.png 가 있으면 창 아이콘으로 (EXE 안에서도 동작)."""
+        import sys
+
+        base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+        png = base / "mdf_converter" / "assets" / "icon.png"
+        if png.exists():
+            try:
+                self._icon = tk.PhotoImage(file=str(png))
+                self.iconphoto(True, self._icon)
+            except tk.TclError:
+                pass
 
     def on_close(self) -> None:
         try:
