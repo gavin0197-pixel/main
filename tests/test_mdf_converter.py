@@ -44,13 +44,24 @@ def test_scan(mf4):
     assert info.t_start == 0 and info.t_end == pytest.approx(9.999)
     assert [(g.group, g.n_channels, g.samples, g.rate) for g in info.groups] == [(0, 2, 10000, 1000), (1, 1, 100, 10)]
     assert info.file_size > 0
-    assert core.max_rate(info.channels) == 1000 and core.fmt_rate(1000.0) == "1000"
+    assert core.max_rate(info.channels) == 1000 and core.fmt_rate_interval(1000.0) == "1 ms"
 
 
-def test_rate_choices_only_lower():
-    assert core.rate_choices(1000)[0] == 500
-    assert all(r < 10 for r in core.rate_choices(10))
-    assert core.rate_choices(0) == []
+def test_interval_format_and_parse():
+    assert [core.fmt_interval(x) for x in (0.005, 0.003, 0.0002, 2.0, 0.1)] == ["5 ms", "3 ms", "200 µs", "2 s", "100 ms"]
+    assert core.fmt_rate_interval(200) == "5 ms" and core.fmt_rate_interval(0) == "-"
+    assert core.parse_interval("5 ms") == pytest.approx(0.005)
+    assert core.parse_interval("5") == pytest.approx(0.005)  # 단위 없으면 ms
+    assert core.parse_interval("0,1 s") == pytest.approx(0.1)
+    assert core.parse_interval("200µs") == pytest.approx(2e-4)
+    assert core.parse_interval("abc") is None
+
+
+def test_interval_choices_only_longer():
+    ch = core.interval_choices(1000)  # 원본 1 ms
+    assert ch[0] == pytest.approx(0.002) and all(c > 0.001 for c in ch)
+    assert all(c > 0.1 for c in core.interval_choices(10))
+    assert core.interval_choices(0) == []
 
 
 def test_export_rejects_rate_not_lower_than_original(mf4, tmp_path):

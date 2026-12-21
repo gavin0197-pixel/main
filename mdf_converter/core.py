@@ -156,31 +156,62 @@ def scan_mdf(mdf, path: str | Path = "", progress: Progress = None) -> MdfInfo:
     return MdfInfo(Path(path), str(getattr(mdf, "version", "")), start, channels, t_min, t_max, groups, size)
 
 
-def fmt_rate(rate: float) -> str:
-    """샘플레이트 표시: 1000 → '1000', 0.5 → '0.5', 333.33 → '333.3'."""
-    if rate <= 0:
-        return "-"
-    if abs(rate - round(rate)) < 1e-9 * max(1.0, rate):
-        return str(int(round(rate)))
-    return f"{rate:.4g}"
-
-
 def max_rate(channels: Sequence[ChannelInfo]) -> float:
     """선택한 채널들의 원본 샘플레이트 중 가장 높은 값 (= '원본 그대로' 저장 시 CSV 행 간격)."""
     return max((c.rate for c in channels), default=0.0)
 
 
-NICE_RATES = (5000, 2000, 1000, 500, 200, 100, 50, 20, 10, 5, 2, 1, 0.5, 0.2, 0.1)
+def _num(x: float) -> str:
+    if abs(x - round(x)) < 1e-6 * max(1.0, abs(x)):
+        return str(int(round(x)))
+    return f"{x:.4g}"
 
 
-def rate_choices(limit: float) -> list[float]:
-    """원본(limit)보다 낮은 샘플레이트 후보 (높은 순). 원본의 1/2, 1/5, 1/10 ... 도 포함."""
-    if limit <= 0:
+def fmt_interval(dt: float) -> str:
+    """샘플 간격 표시: 0.005 → '5 ms', 0.0002 → '200 µs', 2 → '2 s'."""
+    if dt <= 0 or not math.isfinite(dt):
+        return "-"
+    if dt >= 1 - 1e-9:
+        return f"{_num(dt)} s"
+    if dt >= 1e-3 - 1e-12:
+        return f"{_num(dt * 1e3)} ms"
+    return f"{_num(dt * 1e6)} µs"
+
+
+def fmt_rate_interval(rate: float) -> str:
+    """샘플레이트[Hz]를 샘플 간격으로 표시 (1000 Hz → '1 ms')."""
+    return fmt_interval(1.0 / rate) if rate > 0 else "-"
+
+
+_INTERVAL_RE = re.compile(r"^\s*([0-9]*[.,]?[0-9]+(?:[eE][+-]?\d+)?)\s*(ms|us|µs|μs|s|초)?\s*$", re.I)
+
+
+def parse_interval(text: str) -> float | None:
+    """'5 ms', '5ms', '0.01 s', '200 µs', '5'(단위 없으면 ms) → 초. 해석 못 하면 None."""
+    m = _INTERVAL_RE.match(text or "")
+    if not m:
+        return None
+    v = float(m.group(1).replace(",", "."))
+    unit = (m.group(2) or "ms").lower()
+    scale = {"s": 1.0, "초": 1.0, "ms": 1e-3}.get(unit, 1e-6)
+    return v * scale
+
+
+NICE_INTERVALS = (
+    1e-4, 2e-4, 5e-4, 1e-3, 2e-3, 5e-3, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0,
+)
+
+
+def interval_choices(limit_rate: float) -> list[float]:
+    """원본 간격(1/limit_rate)보다 긴 샘플 간격 후보 [s] (짧은 순). 원본의 2, 5, 10배 ... 도 포함."""
+    if limit_rate <= 0:
         return []
-    cands = {limit / k for k in (2, 4, 5, 10, 20, 50, 100)}
-    cands.update(r for r in NICE_RATES if r < limit * (1 - 1e-9))
-    cands = {float(fmt_rate(c)) for c in cands if c >= 0.01}
-    return sorted((c for c in cands if c < limit * (1 - 1e-9)), reverse=True)
+    orig = 1.0 / limit_rate
+    cands = {orig * k for k in (2, 4, 5, 10, 20, 50, 100)}
+    cands.update(d for d in NICE_INTERVALS if d > orig * (1 + 1e-9))
+    # 표시값 기준으로 정리 (333.333 µs → 333.3 µs)
+    cands = {parse_interval(fmt_interval(c)) for c in cands if c <= 60}
+    return sorted(c for c in cands if c and c > orig * (1 + 1e-9))
 
 
 def load_signal(mdf, ch: ChannelInfo, t_start: float | None = None, t_end: float | None = None):
@@ -334,7 +365,7 @@ def export_csv(
             raise ValueError("샘플레이트는 0보다 커야 합니다")
         if limit > 0 and opt.rate >= limit * (1 - 1e-9):
             raise ValueError(
-                f"샘플레이트는 원본({fmt_rate(limit)} Hz)보다 낮아야 합니다. 원본 그대로 저장하려면 '원본 그대로'를 고르세요."
+                f"샘플 간격은 원본({fmt_rate_interval(limit)})보다 길어야 합니다. 원본 그대로 저장하려면 '원본 그대로'를 고르세요."
             )
 
     # 1) 신호 읽기

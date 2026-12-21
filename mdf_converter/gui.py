@@ -127,7 +127,7 @@ class MdfToCsvTab(ttk.Frame):
         infof.pack(fill="x", pady=(4, 4))
         self.info_vars: dict[str, tk.StringVar] = {}
         fields = [("크기", "size"), ("형식", "version"), ("측정 시작", "start"),
-                  ("기록 시간", "duration"), ("채널", "channels"), ("샘플레이트", "rates")]
+                  ("기록 시간", "duration"), ("채널", "channels"), ("샘플 간격", "rates")]
         for n, (label, key) in enumerate(fields):
             r, c = divmod(n, 3)
             ttk.Label(infof, text=label + ":", foreground="#666").grid(row=r, column=c * 2, sticky="w", padx=(0, 4))
@@ -154,7 +154,7 @@ class MdfToCsvTab(ttk.Frame):
         tf.pack(fill="both", expand=True, pady=4)
         self.tree = ttk.Treeview(tf, columns=cols, show="headings", selectmode="extended")
         heads = {"x": "추출", "p": "미리보기", "name": "채널", "unit": "단위", "group": "그룹",
-                 "samples": "샘플 수", "rate": "샘플레이트(Hz)"}
+                 "samples": "샘플 수", "rate": "샘플 간격"}
         widths = {"x": 44, "p": 64, "name": 220, "unit": 60, "group": 44, "samples": 80, "rate": 112}
         for c in cols:
             self.tree.heading(c, text=heads[c])
@@ -216,23 +216,25 @@ class MdfToCsvTab(ttk.Frame):
 
         r2 = ttk.Frame(opt)
         r2.pack(fill="x", pady=4)
-        ttk.Label(r2, text="샘플레이트:").pack(side="left")
-        self.orig_rate_var = tk.StringVar(value="원본 - Hz")
+        ttk.Label(r2, text="샘플 간격:").pack(side="left")
+        self.orig_rate_var = tk.StringVar(value="원본 -")
         ttk.Label(r2, textvariable=self.orig_rate_var, foreground="#06c").pack(side="left", padx=(2, 10))
         self.rate_mode = tk.StringVar(value="orig")
         ttk.Radiobutton(r2, text="원본 그대로", value="orig", variable=self.rate_mode,
                         command=self.update_estimate).pack(side="left")
-        ttk.Radiobutton(r2, text="낮춰서 저장 (용량 줄이기)", value="resample", variable=self.rate_mode,
+        ttk.Radiobutton(r2, text="간격 늘려서 저장 (용량 줄이기)", value="resample", variable=self.rate_mode,
                         command=self.update_estimate).pack(side="left", padx=(8, 2))
         self.rate_var = tk.StringVar(value="")
-        self.rate_cb = ttk.Combobox(r2, textvariable=self.rate_var, width=8)
+        self.rate_cb = ttk.Combobox(r2, textvariable=self.rate_var, width=10)
         self.rate_cb.pack(side="left")
         self.rate_cb.bind("<FocusOut>", lambda e: self._snap_rate())
         self.rate_cb.bind("<Return>", lambda e: self._snap_rate())
-        ttk.Label(r2, text="Hz").pack(side="left", padx=2)
+        ttk.Label(r2, text="(예: 5 ms, 0.1 s)", foreground="#666").pack(side="left", padx=2)
         self.rate_note = tk.StringVar()
-        self.rate_note_lbl = ttk.Label(r2, textvariable=self.rate_note, foreground="#666")
-        self.rate_note_lbl.pack(side="left", padx=6)
+        r2b = ttk.Frame(opt)
+        r2b.pack(fill="x", pady=(0, 4))
+        self.rate_note_lbl = ttk.Label(r2b, textvariable=self.rate_note, foreground="#666")
+        self.rate_note_lbl.pack(side="left", padx=(70, 0))
         self._rate_suspend = False
         self.rate_var.trace_add("write", self._on_rate_typed)
 
@@ -309,13 +311,12 @@ class MdfToCsvTab(ttk.Frame):
         v["start"].set(i.start_time.split(".")[0] if i.start_time else "-")
         v["duration"].set(f"{_hms(i.duration)}  ({i.t_start:g} ~ {i.t_end:g} s)")
         v["channels"].set(f"{len(i.channels)}개 (채널 그룹 {len(i.groups)}개)")
-        by_rate: dict[str, int] = {}
+        by_rate: dict[float, int] = {}
         for g in i.groups:
-            if g.n_channels and g.samples:
-                k = core.fmt_rate(g.rate)
-                by_rate[k] = by_rate.get(k, 0) + g.n_channels
-        rates = sorted(by_rate.items(), key=lambda kv: -float(kv[0]) if kv[0] != "-" else 0)
-        v["rates"].set(", ".join(f"{k} Hz ({n}채널)" for k, n in rates) or "-")
+            if g.n_channels and g.samples and g.rate > 0:
+                by_rate[g.rate] = by_rate.get(g.rate, 0) + g.n_channels
+        rates = sorted(by_rate.items(), key=lambda kv: -kv[0])  # 간격 짧은 순
+        v["rates"].set(", ".join(f"{core.fmt_rate_interval(r)} ({n}채널)" for r, n in rates) or "-")
 
     def _progress(self, frac: float, msg: str) -> None:
         self.pbar["value"] = frac
@@ -346,7 +347,7 @@ class MdfToCsvTab(ttk.Frame):
         return (
             CHECK_ON if self.extract[iid] else CHECK_OFF,
             CHECK_ON if self.preview[iid] else CHECK_OFF,
-            c.name, c.unit, c.group, f"{c.samples:,}", core.fmt_rate(c.rate),
+            c.name, c.unit, c.group, f"{c.samples:,}", core.fmt_rate_interval(c.rate),
         )
 
     def _refresh_rows(self, iids) -> None:
@@ -437,47 +438,42 @@ class MdfToCsvTab(ttk.Frame):
         self._rate_suspend = False
 
     def _snap_rate(self) -> None:
-        """원본 이상 값이 입력되면 고를 수 있는 가장 높은 값으로 바꿈."""
+        """원본보다 짧거나 같은 간격이 입력되면 고를 수 있는 가장 짧은 간격으로 바꿈."""
         limit = self.rate_limit()
-        r = None
-        try:
-            r = _float(self.rate_var.get())
-        except ValueError:
-            pass
-        choices = core.rate_choices(limit)
-        if choices and (r is None or r <= 0 or r >= limit * (1 - 1e-9)):
-            self._set_rate_text(core.fmt_rate(choices[0]))
+        dt = core.parse_interval(self.rate_var.get())
+        choices = core.interval_choices(limit)
+        if choices and (dt is None or dt <= 0 or dt * limit <= 1 + 1e-9):
+            self._set_rate_text(core.fmt_interval(choices[0]))
             self.update_estimate()
+        elif dt:
+            self._set_rate_text(core.fmt_interval(dt))  # '5' → '5 ms' 처럼 정리
 
     def get_rate(self) -> float | None:
+        """선택한 샘플 간격을 샘플레이트[Hz]로 (원본 그대로면 None)."""
         if self.rate_mode.get() != "resample":
             return None
-        r = _float(self.rate_var.get())
-        if r is None or r <= 0:
-            raise ValueError("낮출 샘플레이트(Hz)를 0보다 큰 숫자로 입력하세요")
+        dt = core.parse_interval(self.rate_var.get())
+        if dt is None or dt <= 0:
+            raise ValueError("샘플 간격을 '5 ms', '0.1 s'처럼 입력하세요 (단위 없으면 ms)")
         limit = self.rate_limit()
-        if limit > 0 and r >= limit * (1 - 1e-9):
-            raise ValueError(f"샘플레이트는 원본({core.fmt_rate(limit)} Hz)보다 낮은 값만 고를 수 있습니다.")
-        return r
+        if limit > 0 and dt * limit <= 1 + 1e-9:
+            raise ValueError(f"샘플 간격은 원본({core.fmt_rate_interval(limit)})보다 긴 값만 고를 수 있습니다.")
+        return 1.0 / dt
 
     def update_rate_choices(self) -> None:
         limit = self.rate_limit()
-        choices = core.rate_choices(limit)
-        self.rate_cb.configure(values=[core.fmt_rate(c) for c in choices])
+        choices = core.interval_choices(limit)
+        self.rate_cb.configure(values=[core.fmt_interval(c) for c in choices])
         sel = self.selected_channels()
         self.orig_rate_var.set(
-            f"원본 {core.fmt_rate(limit)} Hz" + (" (체크한 채널 중 최고)" if sel and
-                                                len({c.rate for c in sel}) > 1 else "")
+            f"원본 {core.fmt_rate_interval(limit)}" + (" (체크한 채널 중 가장 짧은 간격)" if sel and
+                                                    len({c.rate for c in sel}) > 1 else "")
         )
-        cur = None
-        try:
-            cur = _float(self.rate_var.get())
-        except ValueError:
-            pass
-        if choices and (cur is None or cur >= limit * (1 - 1e-9)) and self.rate_mode.get() != "resample":
-            # 기본값: 원본의 1/10 에 가장 가까운 후보
-            best = min(choices, key=lambda c: abs(c - limit / 10))
-            self._set_rate_text(core.fmt_rate(best))
+        dt = core.parse_interval(self.rate_var.get())
+        if choices and (dt is None or dt * limit <= 1 + 1e-9) and self.rate_mode.get() != "resample":
+            # 기본값: 원본 간격의 10배에 가장 가까운 후보
+            best = min(choices, key=lambda c: abs(c * limit - 10))
+            self._set_rate_text(core.fmt_interval(best))
 
     def selected_channels(self) -> list[core.ChannelInfo]:
         return [self.by_iid[k] for k, v in self.extract.items() if v]
@@ -508,14 +504,16 @@ class MdfToCsvTab(ttk.Frame):
         if rate:
             limit = self.rate_limit()
             self.rate_note_lbl.configure(foreground="#666")
-            slow = sorted({core.fmt_rate(c.rate) for c in chs if 0 < c.rate < rate * (1 - 1e-9)})
-            self.rate_note.set(f"원본의 1/{limit / rate:.3g}  (실수 채널은 선형 보간, 정수 채널은 직전 값)"
-                               + (f"  ※ {', '.join(slow)} Hz 채널은 값이 반복/보간됨" if slow else ""))
+            slow = sorted({c.rate for c in chs if 0 < c.rate < rate * (1 - 1e-9)}, reverse=True)
+            self.rate_note.set(f"원본 간격의 {limit / rate:.3g}배 → 행 수 약 1/{limit / rate:.3g}"
+                               "  (실수 채널은 선형 보간, 정수 채널은 직전 값)"
+                               + (f"  ※ 간격 {', '.join(core.fmt_rate_interval(r) for r in slow)}인 채널은 값이 반복/보간됨"
+                                  if slow else ""))
             orig = core.estimate_csv_bytes(core.estimate_rows(chs, t0, t1, None), len(chs))
             saved = f" (원본 그대로면 약 {core.human_size(orig)})"
         else:
             saved = ""
-        warn = "  ⚠ 크다! 샘플레이트를 낮춰 보세요" if size > 500 * 1024**2 or rows > 1_048_000 else ""
+        warn = "  ⚠ 크다! 샘플 간격을 늘려 보세요" if size > 500 * 1024**2 or rows > 1_048_000 else ""
         self.est_var.set(f"채널 {len(chs)}개 · 약 {rows:,}행 · 약 {core.human_size(size)}{saved}{warn}")
 
     # ── 그래프 ──
