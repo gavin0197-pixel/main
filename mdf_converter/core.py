@@ -225,6 +225,24 @@ def load_signal(mdf, ch: ChannelInfo, t_start: float | None = None, t_end: float
     return np.asarray(sig.timestamps, dtype=float), samples
 
 
+def value_at(t: np.ndarray, y: np.ndarray, x: float) -> float | None:
+    """시각 x에서의 값 (CSV 리샘플과 같은 규칙: 실수는 선형 보간, 정수는 직전 값). 범위 밖이면 None."""
+    if len(t) == 0 or x < t[0] or x > t[-1]:
+        return None
+    if y.dtype.kind == "f":
+        return float(np.interp(x, t, y))
+    i = int(np.searchsorted(t, x, side="right")) - 1
+    return float(y[max(0, min(i, len(y) - 1))])
+
+
+def fmt_value(v: float | None) -> str:
+    if v is None:
+        return "-"
+    if float(v).is_integer() and abs(v) < 1e12:
+        return str(int(v))
+    return f"{v:.6g}"
+
+
 def envelope(t: np.ndarray, y: np.ndarray, max_points: int = 4000) -> tuple[np.ndarray, np.ndarray]:
     """그래프용 축소: 구간마다 최소/최대를 남겨 피크가 사라지지 않게 함."""
     n = len(t)

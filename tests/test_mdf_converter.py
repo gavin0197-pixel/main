@@ -245,3 +245,11 @@ def test_pick_axis_respects_axis_count():
     full = {str(i): (f"u{i}", i) for i in range(1, 6)}
     assert core.pick_axis("new", full, 5) == 5
     assert core.MAX_Y_AXES == 5
+
+
+def test_value_at_cursor():
+    t = np.array([0.0, 1.0, 2.0])
+    assert core.value_at(t, np.array([0.0, 10.0, 20.0]), 1.5) == pytest.approx(15)   # 실수: 보간
+    assert core.value_at(t, np.array([0, 10, 20], dtype=np.int32), 1.5) == 10        # 정수: 직전 값
+    assert core.value_at(t, np.array([0.0, 1.0, 2.0]), 3.0) is None
+    assert core.fmt_value(3.0) == "3" and core.fmt_value(0.1234567) == "0.123457" and core.fmt_value(None) == "-"

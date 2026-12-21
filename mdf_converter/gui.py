@@ -22,6 +22,7 @@ from . import APP_NAME, __version__, core  # noqa: E402
 
 CHECK_ON, CHECK_OFF = "☑", "☐"
 DIV_AUTO = "자동"
+HILITE = "#1f6fd1"
 PLOT_SPLIT = "Y축별로 위아래로 나누기"
 PLOT_OVERLAY = "한 그래프에 겹치기 (Y축 왼쪽·오른쪽)"
 AXIS_COLORS = ("#1f4e9c", "#b03a2e", "#1e7b34", "#7d3c98", "#b9770e")
@@ -176,6 +177,7 @@ class MdfToCsvTab(ttk.Frame):
         self.tree.pack(side="left", fill="both", expand=True)
         vs.pack(side="left", fill="y")
         self.tree.bind("<Button-1>", self.on_tree_click)
+        self.tree.tag_configure("checked", background="#eef5ff")
         self.tree.bind("<space>", lambda e: self.toggle_selected("x"))
         self.tree.bind("<Return>", lambda e: self.toggle_selected("p"))
 
@@ -228,10 +230,21 @@ class MdfToCsvTab(ttk.Frame):
         self.canvas.mpl_connect("button_press_event", self._on_press)
         self.canvas.mpl_connect("motion_notify_event", self._on_motion)
         self.canvas.mpl_connect("button_release_event", self._on_release)
+        self.full: dict[str, tuple] = {}       # 커서 값 계산용 원본 데이터 (그래프는 축소본)
+        self.cursor_t: float | None = None
+        self._cursor_artists: list = []
+        self._cursor_drag = False
+        self._plotted: list[tuple[str, object, str]] = []  # (채널, 축, 색)
         yf = ttk.Frame(right)
         # 그래프가 공간을 먼저 차지해도 툴바·Y 범위 칸이 보이도록 아래쪽부터 배치
         yf.pack(side="bottom", fill="x", pady=(2, 0), before=self.canvas.get_tk_widget())
         tb.pack(side="bottom", fill="x", before=self.canvas.get_tk_widget())
+        cf = ttk.Frame(right)
+        cf.pack(side="bottom", fill="x", before=self.canvas.get_tk_widget())
+        ttk.Button(cf, text="커서 지우기", command=self.clear_cursor).pack(side="right", padx=4)
+        self.cursor_var = tk.StringVar(value="커서: 그래프를 클릭하면 그 시각의 값이 여기에 표시됩니다 (끌어서 이동)")
+        ttk.Label(cf, textvariable=self.cursor_var, foreground="#333", wraplength=560,
+                  justify="left").pack(side="left", fill="x", expand=True)
         self.ylim_vars: list[tuple[tk.StringVar, tk.StringVar]] = []
         self.yname_vars: list[tk.StringVar] = []
         # Y축 범위 칸: 두 개씩 나란히 (5개여도 그래프가 작아지지 않게)
@@ -302,9 +315,15 @@ class MdfToCsvTab(ttk.Frame):
         self.time_note = tk.StringVar()
         ttk.Label(opt, textvariable=self.time_note, foreground="#666").pack(fill="x", padx=(56, 0))
 
-        r2 = ttk.Frame(opt)
-        r2.pack(fill="x", pady=4)
-        ttk.Label(r2, text="샘플 간격:").pack(side="left")
+        # 샘플 간격은 파란 테두리로 따로 묶어 눈에 띄게
+        outer = tk.Frame(opt, bg=HILITE, padx=2, pady=2)  # 파란 테두리
+        outer.pack(fill="x", pady=(6, 6))
+        rate_box = ttk.Frame(outer, padding=(8, 4))
+        rate_box.pack(fill="x")
+        ttk.Label(rate_box, text="샘플 간격 (CSV 용량 줄이기)", foreground=HILITE,
+                  font=("TkDefaultFont", 10, "bold")).pack(anchor="w")
+        r2 = ttk.Frame(rate_box)
+        r2.pack(fill="x", pady=(2, 2))
         self.orig_rate_var = tk.StringVar(value="원본 -")
         ttk.Label(r2, textvariable=self.orig_rate_var, foreground="#06c").pack(side="left", padx=(2, 10))
         self.rate_mode = tk.StringVar(value="orig")
@@ -319,10 +338,10 @@ class MdfToCsvTab(ttk.Frame):
         self.rate_cb.bind("<Return>", lambda e: self._snap_rate())
         ttk.Label(r2, text="(예: 5 ms, 0.1 s)", foreground="#666").pack(side="left", padx=2)
         self.rate_note = tk.StringVar()
-        r2b = ttk.Frame(opt)
-        r2b.pack(fill="x", pady=(0, 4))
+        r2b = ttk.Frame(rate_box)
+        r2b.pack(fill="x", pady=(0, 2))
         self.rate_note_lbl = ttk.Label(r2b, textvariable=self.rate_note, foreground="#666")
-        self.rate_note_lbl.pack(side="left", padx=(70, 0))
+        self.rate_note_lbl.pack(side="left")
         self._rate_suspend = False
         self.rate_var.trace_add("write", self._on_rate_typed)
 
@@ -378,6 +397,8 @@ class MdfToCsvTab(ttk.Frame):
         def done(res):
             self.mdf, self.info = res
             self.cache.clear()
+            self.full.clear()
+            self.cursor_t = None
             self.by_iid = {f"{c.group}:{c.index}": c for c in self.info.channels}
             self.extract = {k: False for k in self.by_iid}
             self.preview = {k: False for k in self.by_iid}
@@ -421,15 +442,29 @@ class MdfToCsvTab(ttk.Frame):
         messagebox.showerror(APP_NAME, f"{e}\n\n{tb[-1500:]}")
 
     # ── 채널 목록 ──
+    def _sorted_iids(self, iids) -> list[str]:
+        """추출/미리보기가 체크된 채널을 맨 위로 (그 안에서는 파일 순서)."""
+        order = {k: n for n, k in enumerate(self.by_iid)}
+        return sorted(iids, key=lambda k: (not (self.extract.get(k) or self.preview.get(k)), order[k]))
+
     def fill_tree(self) -> None:
         self.tree.delete(*self.tree.get_children())
         if not self.info:
             return
         q = self.search_var.get().strip().lower()
-        for iid, c in self.by_iid.items():
+        for iid in self._sorted_iids(self.by_iid):
+            c = self.by_iid[iid]
             if q and q not in c.name.lower() and q not in c.unit.lower() and q not in c.comment.lower():
                 continue
-            self.tree.insert("", "end", iid=iid, values=self._row(iid))
+            self.tree.insert("", "end", iid=iid, values=self._row(iid), tags=self._tags(iid))
+
+    def _tags(self, iid: str):
+        return ("checked",) if (self.extract.get(iid) or self.preview.get(iid)) else ()
+
+    def _reorder(self) -> None:
+        """체크 상태가 바뀌면 순서만 다시 맞춤 (선택·스크롤 유지)."""
+        for n, iid in enumerate(self._sorted_iids(self.tree.get_children())):
+            self.tree.move(iid, "", n)
 
     def _row(self, iid: str):
         c = self.by_iid[iid]
@@ -443,7 +478,8 @@ class MdfToCsvTab(ttk.Frame):
     def _refresh_rows(self, iids) -> None:
         for iid in iids:
             if self.tree.exists(iid):
-                self.tree.item(iid, values=self._row(iid))
+                self.tree.item(iid, values=self._row(iid), tags=self._tags(iid))
+        self._reorder()
 
     def on_tree_click(self, ev) -> str | None:
         if self.tree.identify_region(ev.x, ev.y) != "cell":
@@ -707,6 +743,8 @@ class MdfToCsvTab(ttk.Frame):
                     except Exception as e:  # noqa: BLE001
                         out[k] = ("error", str(e))
                         continue
+                    if r is not None:
+                        self.full[k] = r
                     out[k] = core.envelope(*r) if r is not None else ("error", "숫자 채널 아님")
             return out
 
@@ -746,9 +784,17 @@ class MdfToCsvTab(ttk.Frame):
         i = self._boundary_at(ev.y)
         if i is not None:
             self._drag = i
+            return
+        if ev.inaxes is not None and ev.xdata is not None and self._plotted:
+            self._cursor_drag = True
+            self.set_cursor(ev.xdata)
 
     def _on_motion(self, ev) -> None:
         widget = self.canvas.get_tk_widget()
+        if self._cursor_drag:
+            if ev.xdata is not None:
+                self.set_cursor(ev.xdata)
+            return
         if self._drag is None:
             if not self._toolbar_busy():
                 near = self._boundary_at(ev.y) is not None
@@ -774,6 +820,48 @@ class MdfToCsvTab(ttk.Frame):
 
     def _on_release(self, ev) -> None:
         self._drag = None
+        self._cursor_drag = False
+
+    # ── 커서 ──
+    def set_cursor(self, t: float) -> None:
+        self.cursor_t = float(t)
+        self._draw_cursor()
+
+    def clear_cursor(self) -> None:
+        self.cursor_t = None
+        self._draw_cursor()
+
+    def cursor_values(self) -> list[tuple[str, float | None, str]]:
+        """커서 시각의 (채널 이름, 값, 단위) — 그래프의 축소본이 아닌 원본 데이터 기준."""
+        out = []
+        for k, _ax, _c in self._plotted:
+            c = self.by_iid[k]
+            v = core.value_at(*self.full[k], self.cursor_t) if k in self.full else None
+            out.append((c.name, v, c.unit))
+        return out
+
+    def _draw_cursor(self) -> None:
+        for a in self._cursor_artists:
+            try:
+                a.remove()
+            except (ValueError, NotImplementedError):
+                pass
+        self._cursor_artists = []
+        if self.cursor_t is None or not self._plotted:
+            self.cursor_var.set("커서: 그래프를 클릭하면 그 시각의 값이 여기에 표시됩니다 (끌어서 이동)")
+            self.canvas.draw_idle()
+            return
+        t = self.cursor_t
+        for ax in getattr(self, "_x_axes", []):
+            self._cursor_artists.append(ax.axvline(t, color="#222", lw=0.9, ls="--", zorder=5))
+        vals = self.cursor_values()
+        for (k, ax, color), (_n, v, _u) in zip(self._plotted, vals):
+            if v is not None:
+                (m,) = ax.plot([t], [v], "o", ms=5, color=color, mec="white", mew=0.8, zorder=6)
+                self._cursor_artists.append(m)
+        parts = [f"{n}: {core.fmt_value(v)}{(' ' + u) if (u and v is not None) else ''}" for n, v, u in vals]
+        self.cursor_var.set(f"커서 t = {t:.6g} s   │   " + "   │   ".join(parts))
+        self.canvas.draw_idle()
 
     def ylim_from_plot(self) -> None:
         """툴바로 확대한 뒤 누르면 각 Y축의 현재 범위를 칸에 채움."""
@@ -791,6 +879,8 @@ class MdfToCsvTab(ttk.Frame):
 
     def _draw(self) -> None:
         self.fig.clear()
+        self._plotted = []
+        self._cursor_artists = []
         self._axes_by_no = {}
         keys = [k for k, v in self.preview.items() if v] if self.info else []
         for nv in getattr(self, "yname_vars", []):
@@ -802,7 +892,8 @@ class MdfToCsvTab(ttk.Frame):
             ax.set_xticks([])
             ax.set_yticks([])
             self.plot_msg.set("")
-            self.canvas.draw_idle()
+            self._x_axes = []
+            self._draw_cursor()
             return
         for k in keys:
             if k not in self.yaxis:
@@ -854,8 +945,9 @@ class MdfToCsvTab(ttk.Frame):
                 if isinstance(data[0], str):
                     errs.append(f"{c.name}: {data[1]}")
                     continue
-                (ln,) = ax.plot(data[0], data[1], lw=0.8, label=f"{c.label}  (Y{no})",
-                                color=palette[color_i % len(palette)])
+                color = palette[color_i % len(palette)]
+                (ln,) = ax.plot(data[0], data[1], lw=0.8, label=f"{c.label}  (Y{no})", color=color)
+                self._plotted.append((k, ax, color))
                 color_i += 1
                 handles.append(ln)
                 if c.unit and c.unit not in units:
@@ -897,9 +989,10 @@ class MdfToCsvTab(ttk.Frame):
         else:
             self._split_axes = [self._axes_by_no[no] for no in nos]
             self._split_nos = list(nos)
+        self._x_axes = x_axes
         self.plot_msg.set(("그릴 수 없음: " + "; ".join(errs)) if errs else
                           f"{len(keys)}개 채널, Y축 {len(nos)}개 (노란 영역 = 저장 구간)")
-        self.canvas.draw_idle()
+        self._draw_cursor()
 
     def _shade_range(self, preview_keys) -> tuple[float, float] | None:
         """추출(저장) 구간 — 전체가 아니면 노랗게 표시."""
