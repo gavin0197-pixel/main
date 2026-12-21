@@ -6,10 +6,12 @@ import queue
 import threading
 import traceback
 import tkinter as tk
+from tkinter import font as tkfont
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import matplotlib
+import matplotlib.colors
 
 matplotlib.use("TkAgg")
 from matplotlib import font_manager  # noqa: E402
@@ -23,6 +25,9 @@ from . import APP_NAME, __version__, core  # noqa: E402
 CHECK_ON, CHECK_OFF = "☑", "☐"
 DIV_AUTO = "자동"
 HILITE = "#1f6fd1"
+CURSOR_COLOR = "#2c3e50"
+CURSOR_HINT = "그래프를 클릭하면 그 시각의 채널별 값이 여기에 나옵니다 (끌어서 이동)"
+CURSOR_COLS = 3  # 한 줄에 채널 몇 개
 PLOT_SPLIT = "Y축별로 위아래로 나누기"
 PLOT_OVERLAY = "한 그래프에 겹치기 (Y축 왼쪽·오른쪽)"
 AXIS_COLORS = ("#1f4e9c", "#b03a2e", "#1e7b34", "#7d3c98", "#b9770e")
@@ -239,12 +244,27 @@ class MdfToCsvTab(ttk.Frame):
         # 그래프가 공간을 먼저 차지해도 툴바·Y 범위 칸이 보이도록 아래쪽부터 배치
         yf.pack(side="bottom", fill="x", pady=(2, 0), before=self.canvas.get_tk_widget())
         tb.pack(side="bottom", fill="x", before=self.canvas.get_tk_widget())
-        cf = ttk.Frame(right)
-        cf.pack(side="bottom", fill="x", before=self.canvas.get_tk_widget())
-        ttk.Button(cf, text="커서 지우기", command=self.clear_cursor).pack(side="right", padx=4)
-        self.cursor_var = tk.StringVar(value="커서: 그래프를 클릭하면 그 시각의 값이 여기에 표시됩니다 (끌어서 이동)")
-        ttk.Label(cf, textvariable=self.cursor_var, foreground="#333", wraplength=560,
-                  justify="left").pack(side="left", fill="x", expand=True)
+        # 커서 값 섹션: 그래프 바로 아래, 테두리로 구분하고 글씨를 크게
+        base = tkfont.nametofont("TkDefaultFont")
+        size = abs(int(base.cget("size"))) or 9
+        self.f_cur = base.copy()
+        self.f_cur.configure(size=size + 2)
+        self.f_cur_b = base.copy()
+        self.f_cur_b.configure(size=size + 3, weight="bold")
+        cborder = tk.Frame(right, bg=CURSOR_COLOR, padx=2, pady=2)
+        cborder.pack(side="bottom", fill="x", pady=(4, 2), before=self.canvas.get_tk_widget())
+        cf = ttk.Frame(cborder, padding=(8, 4))
+        cf.pack(fill="x")
+        head = ttk.Frame(cf)
+        head.pack(fill="x")
+        ttk.Label(head, text="커서", font=self.f_cur_b, foreground=CURSOR_COLOR).pack(side="left")
+        self.cursor_var = tk.StringVar()
+        ttk.Label(head, textvariable=self.cursor_var, font=self.f_cur_b).pack(side="left", padx=(12, 0))
+        ttk.Button(head, text="커서 지우기", command=self.clear_cursor).pack(side="right")
+        self.cursor_body = ttk.Frame(cf)
+        self.cursor_body.pack(fill="x", pady=(2, 0))
+        self._cursor_cells: dict[str, tk.StringVar] = {}
+        self._cursor_keys: tuple = ()
         self.ylim_vars: list[tuple[tk.StringVar, tk.StringVar]] = []
         self.yname_vars: list[tk.StringVar] = []
         # Y축 범위 칸: 두 개씩 나란히 (5개여도 그래프가 작아지지 않게)
@@ -848,7 +868,8 @@ class MdfToCsvTab(ttk.Frame):
                 pass
         self._cursor_artists = []
         if self.cursor_t is None or not self._plotted:
-            self.cursor_var.set("커서: 그래프를 클릭하면 그 시각의 값이 여기에 표시됩니다 (끌어서 이동)")
+            self.cursor_var.set("")
+            self._build_cursor_cells(None)
             self.canvas.draw_idle()
             return
         t = self.cursor_t
@@ -859,9 +880,33 @@ class MdfToCsvTab(ttk.Frame):
             if v is not None:
                 (m,) = ax.plot([t], [v], "o", ms=5, color=color, mec="white", mew=0.8, zorder=6)
                 self._cursor_artists.append(m)
-        parts = [f"{n}: {core.fmt_value(v)}{(' ' + u) if (u and v is not None) else ''}" for n, v, u in vals]
-        self.cursor_var.set(f"커서 t = {t:.6g} s   │   " + "   │   ".join(parts))
+        self.cursor_var.set(f"t = {t:.6g} s")
+        self._build_cursor_cells(self._plotted)
+        for (k, _ax, _c), (_n, v, u) in zip(self._plotted, vals):
+            self._cursor_cells[k].set(f"{core.fmt_value(v)} {u}".rstrip() if v is not None else "- (데이터 없음)")
         self.canvas.draw_idle()
+
+    def _build_cursor_cells(self, plotted) -> None:
+        """채널마다 [색 ■] 이름  값 단위 칸. 채널 구성이 바뀔 때만 다시 만듦 (끌 때는 값만 바꿈)."""
+        keys = tuple((k, c) for k, _ax, c in plotted) if plotted else ()
+        if keys == self._cursor_keys and keys:
+            return
+        self._cursor_keys = keys
+        for w in self.cursor_body.winfo_children():
+            w.destroy()
+        self._cursor_cells = {}
+        if not keys:
+            ttk.Label(self.cursor_body, text=CURSOR_HINT, foreground="#666").grid(row=0, column=0, sticky="w")
+            return
+        for n, (k, color) in enumerate(keys):
+            r, c = divmod(n, CURSOR_COLS)
+            cell = ttk.Frame(self.cursor_body)
+            cell.grid(row=r, column=c, sticky="w", padx=(0, 22), pady=1)
+            tk.Label(cell, text="■", fg=matplotlib.colors.to_hex(color), font=self.f_cur_b).pack(side="left")
+            ttk.Label(cell, text=self.by_iid[k].name + ":", font=self.f_cur).pack(side="left", padx=(2, 4))
+            v = tk.StringVar()
+            ttk.Label(cell, textvariable=v, font=self.f_cur_b).pack(side="left")
+            self._cursor_cells[k] = v
 
     def ylim_from_plot(self) -> None:
         """툴바로 확대한 뒤 누르면 각 Y축의 현재 범위를 칸에 채움."""
