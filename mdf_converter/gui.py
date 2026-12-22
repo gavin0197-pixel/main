@@ -245,10 +245,13 @@ class MdfToCsvTab(ttk.Frame):
         self._cursor_artists: list = []
         self._cursor_drag = False
         self._plotted: list[tuple[str, object, str]] = []  # (채널, 축, 색)
-        yf = ttk.Frame(right)
-        # 그래프가 공간을 먼저 차지해도 툴바·Y 범위 칸이 보이도록 아래쪽부터 배치
-        yf.pack(side="bottom", fill="x", pady=(2, 0), before=self.canvas.get_tk_widget())
         tb.pack(side="bottom", fill="x", before=self.canvas.get_tk_widget())
+        # 아래 띠: [추출 설정 | 커서 + Y축 범위] — 그래프가 오른쪽 위 공간을 모두 쓰도록 커서·Y 범위는 아래로
+        bottom = ttk.Frame(self)
+        bottom.pack(fill="x", pady=(6, 0), side="bottom", before=pane)  # 창이 작아도 저장 버튼이 보이도록 먼저 배치
+        self.bottom = bottom
+        side = ttk.Frame(bottom)
+        side.pack(side="right", fill="both", expand=True, padx=(8, 0))
         # 커서 값 섹션: 그래프 바로 아래, 테두리로 구분하고 글씨를 크게
         base = tkfont.nametofont("TkDefaultFont")
         size = abs(int(base.cget("size"))) or 9
@@ -256,8 +259,8 @@ class MdfToCsvTab(ttk.Frame):
         self.f_cur.configure(size=size + 2)
         self.f_cur_b = base.copy()
         self.f_cur_b.configure(size=size + 3, weight="bold")
-        cborder = tk.Frame(right, bg=CURSOR_COLOR, padx=2, pady=2)
-        cborder.pack(side="bottom", fill="x", pady=(4, 2), before=self.canvas.get_tk_widget())
+        cborder = tk.Frame(side, bg=CURSOR_COLOR, padx=2, pady=2)
+        cborder.pack(fill="x", pady=(6, 4))
         cf = ttk.Frame(cborder, padding=(8, 4))
         cf.pack(fill="x")
         head = ttk.Frame(cf)
@@ -270,6 +273,8 @@ class MdfToCsvTab(ttk.Frame):
         self.cursor_body.pack(fill="x", pady=(2, 0))
         self._cursor_cells: dict[str, tk.StringVar] = {}
         self._cursor_keys: tuple = ()
+        yf = ttk.LabelFrame(side, text="Y축 범위 / 눈금 칸 수", padding=(6, 2))
+        yf.pack(fill="x")
         self.ylim_vars: list[tuple[tk.StringVar, tk.StringVar]] = []
         self.yname_vars: list[tk.StringVar] = []
         # Y축 범위 칸: 두 개씩 나란히 (5개여도 그래프가 작아지지 않게)
@@ -305,9 +310,9 @@ class MdfToCsvTab(ttk.Frame):
         self._show_axis_controls()
         self.redraw()
 
-        # 아래: 옵션
-        opt = ttk.LabelFrame(self, text="추출 설정", padding=6)
-        opt.pack(fill="x", pady=(6, 0), side="bottom", before=pane)  # 창이 작아도 저장 버튼이 보이도록 먼저 배치
+        # 아래 왼쪽: 옵션
+        opt = ttk.LabelFrame(self.bottom, text="추출 설정", padding=6)
+        opt.pack(side="left", fill="y")
 
         r1 = ttk.Frame(opt)
         r1.pack(fill="x")
@@ -334,11 +339,13 @@ class MdfToCsvTab(ttk.Frame):
         self.toff_var.trace_add("write", lambda *_: (self.tmode_var.set("manual"), self.update_estimate()))
         self.tmode_var.trace_add("write", lambda *_: self.update_estimate())
         self.trim_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(r1b, text="값 없는 앞/뒤 구간 잘라내기 (체크한 채널 모두에 값이 있는 구간만)",
+        r1c = ttk.Frame(opt)
+        r1c.pack(fill="x", pady=(2, 0))
+        ttk.Checkbutton(r1c, text="값 없는 앞/뒤 구간 잘라내기 (체크한 채널 모두에 값이 있는 구간만)",
                         variable=self.trim_var, command=lambda: (self.update_estimate(), self.redraw_light())
                         ).pack(side="left")
         self.time_note = tk.StringVar()
-        ttk.Label(opt, textvariable=self.time_note, foreground="#666").pack(fill="x", padx=(56, 0))
+        ttk.Label(opt, textvariable=self.time_note, foreground="#666").pack(fill="x", padx=(20, 0))
 
         # 샘플 간격은 파란 테두리로 따로 묶어 눈에 띄게
         outer = tk.Frame(opt, bg=HILITE, padx=2, pady=2)  # 파란 테두리
@@ -384,10 +391,9 @@ class MdfToCsvTab(ttk.Frame):
         self.dec_var = tk.StringVar(value=".")
         ttk.Combobox(r3, textvariable=self.dec_var, state="readonly", width=4, values=[".", ","]).pack(side="left", padx=2)
         self.enum_text_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(r3, text="상태 신호는 글자 열도 추가 (이름_text)", variable=self.enum_text_var
-                        ).pack(side="left", padx=(12, 0))
+        ttk.Checkbutton(opt, text="상태 신호는 글자 열도 추가 (이름_text)", variable=self.enum_text_var
+                        ).pack(anchor="w", pady=(4, 0))
         self.est_var = tk.StringVar()
-        ttk.Label(r3, textvariable=self.est_var, foreground="#0a5").pack(side="left", padx=12)
 
         r4 = ttk.Frame(opt)
         r4.pack(fill="x", pady=(6, 0))
@@ -395,8 +401,9 @@ class MdfToCsvTab(ttk.Frame):
         self.export_btn.pack(side="left")
         self.pbar = ttk.Progressbar(r4, maximum=1.0, length=260)
         self.pbar.pack(side="left", padx=8)
+        ttk.Label(r4, textvariable=self.est_var, foreground="#0a5").pack(side="left")
         self.status = tk.StringVar()
-        ttk.Label(r4, textvariable=self.status).pack(side="left", fill="x", expand=True)
+        ttk.Label(opt, textvariable=self.status).pack(fill="x")
 
     # ── 파일 열기 ──
     def browse(self) -> None:
