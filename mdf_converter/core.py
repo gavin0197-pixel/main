@@ -40,6 +40,7 @@ class ChannelInfo:
     t_end: float
     comment: str = ""
     sample_rate: float = 0.0  # 원본 샘플레이트 [Hz] (시간 간격의 중앙값으로 계산)
+    text_table: bool = False  # 값 → 글자 변환표가 있는 채널 (상태 신호 후보, 실제 판정은 데이터를 읽은 뒤)
 
     @property
     def key(self) -> tuple[str, int, int]:
@@ -135,7 +136,9 @@ def scan_mdf(mdf, path: str | Path = "", progress: Progress = None) -> MdfInfo:
             unit = getattr(ch, "unit", "") or ""
             # 구조체(바이트 배열 컨테이너) 등 자식 채널을 가진 컴포지트는 그대로 둠 (값이 아닌 채널은 추출 시 건너뜀)
             comment = getattr(ch, "comment", "") or ""
-            channels.append(ChannelInfo(name, g, i, str(unit), cycles, ts, te, str(comment), rate))
+            conv = getattr(ch, "conversion", None)
+            has_text = conv is not None and getattr(conv, "conversion_type", None) in TEXT_CONVERSIONS
+            channels.append(ChannelInfo(name, g, i, str(unit), cycles, ts, te, str(comment), rate, has_text))
         try:
             acq = str(getattr(grp.channel_group, "acq_name", "") or "")
         except Exception:
@@ -214,15 +217,92 @@ def interval_choices(limit_rate: float) -> list[float]:
     return sorted(c for c in cands if c and c > orig * (1 + 1e-9))
 
 
-def load_signal(mdf, ch: ChannelInfo, t_start: float | None = None, t_end: float | None = None):
-    """(timestamps, samples) — 숫자 1차원 채널만. 아니면 None."""
+# MDF 변환 종류 중 값 → 글자: 7 = 값→글자 표(TABX), 8 = 범위→글자 표(RTABX), 11 = 비트필드→글자
+TEXT_CONVERSIONS = {7, 8, 11}
+_RANGE_DESC_RE = re.compile(r"~|\.\.|0x[0-9a-f]+\s*-\s*0x[0-9a-f]+", re.I)
+
+
+@dataclass
+class Loaded:
+    """읽은 채널. kind = "num"(일반 숫자) / "enum"(상태 신호: values 는 원래 숫자, texts 는 숫자 → 글자)."""
+    t: np.ndarray
+    values: np.ndarray
+    kind: str = "num"
+    texts: dict | None = None
+
+    def text_of(self, v) -> str:
+        if not self.texts or v is None or (isinstance(v, float) and math.isnan(v)):
+            return ""
+        return self.texts.get(int(v), "")
+
+
+def _decode(x) -> str:
+    if isinstance(x, bytes):
+        return x.decode("utf-8", errors="replace").strip("\x00").strip()
+    return str(x).strip()
+
+
+def classify_text_signal(raw: np.ndarray, phys: np.ndarray) -> tuple[str, dict[int, str]]:
+    """값→글자 변환이 붙은 채널을 상태 신호(enum)로 볼지, 사실상 숫자(num)로 볼지 판정.
+    - 원래 숫자마다 실제로 붙은 글자를 모음 (변환 종류와 상관없이 데이터 기준)
+    - 글자가 '0x0~0xFF:...' 같은 범위 설명뿐이거나, 표에 없는 값(빈 글자)이 절반 이상이거나,
+      서로 다른 값이 64개를 넘으면 숫자로 봄 (카운터, CRC 등)"""
+    if raw.dtype.kind not in "biuf" or len(raw) == 0:
+        return "num", {}
+    uniq, first = np.unique(raw, return_index=True)
+    texts = {int(u): _decode(phys[i]) for u, i in zip(uniq, first)}
+    if len(uniq) > 64:
+        return "num", texts
+    named = [t for t in texts.values() if t]
+    if not named or all(_RANGE_DESC_RE.search(t) for t in named):
+        return "num", texts
+    inv = np.isin(raw, [u for u, t in texts.items() if not t])
+    if inv.mean() >= 0.5:
+        return "num", texts
+    return "enum", {k: v for k, v in texts.items() if v}
+
+
+def load_channel(mdf, ch: ChannelInfo, t_start: float | None = None, t_end: float | None = None) -> Loaded | None:
+    """숫자 채널은 그대로, 값→글자 채널은 원래 숫자 + 글자표로 읽음. 쓸 수 없는 채널(배열·구조체 등)은 None."""
     sig = mdf.get(ch.name, ch.group, ch.index)
     if t_start is not None or t_end is not None:
         sig = sig.cut(start=t_start, stop=t_end, include_ends=False)
     samples = np.asarray(sig.samples)
-    if samples.ndim != 1 or samples.dtype.kind not in "biuf":
+    t = np.asarray(sig.timestamps, dtype=float)
+    if samples.ndim != 1:
         return None
-    return np.asarray(sig.timestamps, dtype=float), samples
+    if samples.dtype.kind in "biuf":
+        return Loaded(t, samples)
+    # 글자(또는 숫자·글자 섞임): 변환 전 원래 숫자를 다시 읽음
+    raw_sig = mdf.get(ch.name, ch.group, ch.index, raw=True)
+    if t_start is not None or t_end is not None:
+        raw_sig = raw_sig.cut(start=t_start, stop=t_end, include_ends=False)
+    raw = np.asarray(raw_sig.samples)
+    if raw.ndim != 1 or raw.dtype.kind not in "biuf" or len(raw) != len(samples):
+        return None
+    if samples.dtype.kind == "O":
+        # 일부 값만 글자(예: 255 → 'Error'), 나머지는 물리값 숫자: 숫자는 물리값, 글자 부분은 빈 값
+        vals = np.array([float(x) if isinstance(x, (int, float, np.number)) else np.nan for x in samples])
+        if np.isfinite(vals).mean() >= 0.5:
+            return Loaded(t, vals)
+    kind, texts = classify_text_signal(raw, samples)
+    return Loaded(t, raw, kind, texts if kind == "enum" else None)
+
+
+def load_signal(mdf, ch: ChannelInfo, t_start: float | None = None, t_end: float | None = None):
+    """(timestamps, 값) — 숫자로 쓸 수 없으면 None. 상태 신호는 원래 숫자."""
+    r = load_channel(mdf, ch, t_start, t_end)
+    return None if r is None else (r.t, r.values)
+
+
+def segments(t: np.ndarray, v: np.ndarray) -> list[tuple[float, float, int]]:
+    """상태 신호를 (시작, 끝, 값) 구간으로. 끝은 다음 구간 시작 (마지막은 마지막 샘플 시각)."""
+    if len(v) == 0:
+        return []
+    cut = np.flatnonzero(np.diff(v) != 0) + 1
+    starts = np.r_[0, cut]
+    ends = np.r_[cut, len(v) - 1]
+    return [(float(t[a]), float(t[b]), int(v[a])) for a, b in zip(starts, ends)]
 
 
 def value_at(t: np.ndarray, y: np.ndarray, x: float) -> float | None:
@@ -374,6 +454,7 @@ class CsvOptions:
     time_from_zero: bool = False       # 첫 행 시간을 0 s로
     time_offset: float = 0.0           # time_from_zero 가 아닐 때: 저장 시간 = 원본 시간 − time_offset
     trim_common: bool = False          # 모든 채널에 값이 있는 구간만 저장 (값 없는 앞/뒤 구간 잘라냄)
+    enum_text: bool = True             # 상태 신호는 숫자 열 옆에 '이름_text' 글자 열도 추가
     header: str = HEADER_NAME_UNIT
     delimiter: str = ","
     decimal: str = "."
@@ -430,6 +511,7 @@ def export_csv(
 
     # 1) 신호 읽기
     loaded: list[tuple[ChannelInfo, np.ndarray, np.ndarray]] = []
+    enum_texts: dict[int, dict] = {}  # loaded 순번 → 글자표
     skipped: list[str] = []
     notes: list[str] = []
     for k, ch in enumerate(channels):
@@ -437,14 +519,16 @@ def export_csv(
             raise InterruptedError
         _report(progress, 0.4 * k / len(channels), f"읽는 중: {ch.name}")
         try:
-            r = load_signal(mdf, ch, t0, t1)
+            r = load_channel(mdf, ch, t0, t1)
         except Exception as e:  # pragma: no cover - 파일별 예외
             skipped.append(f"{ch.name} ({e})")
             continue
         if r is None:
-            skipped.append(f"{ch.name} (숫자 채널 아님)")
+            skipped.append(f"{ch.name} (값으로 쓸 수 없는 채널)")
             continue
-        loaded.append((ch, r[0], r[1]))
+        if r.kind == "enum":
+            enum_texts[len(loaded)] = r.texts or {}
+        loaded.append((ch, r.t, r.values))
     if not loaded:
         raise ValueError("추출할 수 있는 숫자 채널이 없습니다: " + ", ".join(skipped))
 
@@ -483,11 +567,17 @@ def export_csv(
                for _, t, y in loaded]
     chs = [c for c, _, _ in loaded]
     names = _unique_names(chs)
-    if opt.header == HEADER_NAME_UNIT:
-        header = [opt.time_name + " [s]"] + [f"{n} [{c.unit}]" if c.unit else n for n, c in zip(names, chs)]
-    else:
-        header = [opt.time_name] + names
-    unit_row = ["s"] + [c.unit for c in chs] if opt.header == HEADER_UNIT_ROW else None
+    header = [opt.time_name + (" [s]" if opt.header == HEADER_NAME_UNIT else "")]
+    units = ["s"]
+    text_after: dict[int, dict] = {}  # 숫자 열 순번 → 글자표 (그 뒤에 글자 열)
+    for j, (n, c) in enumerate(zip(names, chs)):
+        header.append(f"{n} [{c.unit}]" if (opt.header == HEADER_NAME_UNIT and c.unit) else n)
+        units.append(c.unit)
+        if opt.enum_text and j in enum_texts:
+            text_after[j] = enum_texts[j]
+            header.append(f"{n}_text")
+            units.append("text")
+    unit_row = units if opt.header == HEADER_UNIT_ROW else None
     if opt.time_from_zero and len(grid):
         time_col = grid - grid[0]
     elif opt.time_offset:
@@ -508,15 +598,55 @@ def export_csv(
                 raise InterruptedError
             _report(progress, 0.4 + 0.6 * s / max(1, n), f"쓰는 중: {s:,}/{n:,} 행")
             e = min(n, s + step)
-            block = np.column_stack([time_col[s:e]] + [np.asarray(c[s:e], dtype=float) for c in columns])
-            buf = io.StringIO()
-            np.savetxt(buf, block, fmt=opt.float_format, delimiter="\x00")
-            text = buf.getvalue().replace("nan", "")
-            if opt.decimal != ".":
-                text = text.replace(".", opt.decimal)
-            f.write(text.replace("\x00", opt.delimiter))
+            if not text_after:
+                block = np.column_stack([time_col[s:e]] + [np.asarray(c[s:e], dtype=float) for c in columns])
+                buf = io.StringIO()
+                np.savetxt(buf, block, fmt=opt.float_format, delimiter="\x00")
+                text = buf.getvalue().replace("nan", "")
+                if opt.decimal != ".":
+                    text = text.replace(".", opt.decimal)
+                f.write(text.replace("\x00", opt.delimiter))
+            else:
+                f.write(_rows_with_text(time_col[s:e], [c[s:e] for c in columns], text_after, opt))
     _report(progress, 1.0, "완료")
     return ExportResult(out_path, n, len(header), skipped, notes)
+
+
+def _num_strings(a: np.ndarray, opt: CsvOptions) -> np.ndarray:
+    out = np.char.mod(opt.float_format, np.asarray(a, dtype=float))
+    out = np.where(np.char.find(out, "nan") >= 0, "", out)
+    return np.char.replace(out, ".", opt.decimal) if opt.decimal != "." else out
+
+
+def _csv_quote(text: str, delim: str) -> str:
+    if any(ch in text for ch in (delim, '"', "\n", "\r")):
+        return '"' + text.replace('"', '""') + '"'
+    return text
+
+
+def _rows_with_text(time_col, columns, text_after: dict[int, dict], opt: CsvOptions) -> str:
+    """상태 신호 글자 열이 섞인 덩어리를 CSV 문자열로 (숫자 부분의 소수점만 바꿈)."""
+    cols = [_num_strings(time_col, opt)]
+    for j, c in enumerate(columns):
+        cols.append(_num_strings(c, opt))
+        if j in text_after:
+            table = {k: _csv_quote(v, opt.delimiter) for k, v in text_after[j].items()}
+            cf = np.asarray(c, dtype=float)
+            ok = np.isfinite(cf)
+            keys = np.zeros(len(cf), dtype=np.int64)
+            keys[ok] = cf[ok].astype(np.int64)
+            cols.append(_map_texts(keys, ok, table).astype(str))
+    line = cols[0]
+    for c in cols[1:]:
+        line = np.char.add(np.char.add(line, opt.delimiter), c)
+    return "\n".join(line.tolist()) + "\n" if len(line) else ""
+
+
+def _map_texts(keys: np.ndarray, ok: np.ndarray, table: dict) -> np.ndarray:
+    out = np.full(len(keys), "", dtype=object)
+    for k, v in table.items():
+        out[ok & (keys == k)] = v
+    return out
 
 
 # ═════════════════════════════════════════════════════════════════════
@@ -698,6 +828,7 @@ class ChannelData:
     name: str
     unit: str
     values: np.ndarray
+    texts: dict | None = None  # 상태 신호: 숫자 → 글자 (MF4에 값→글자 변환표로 씀)
 
 
 @dataclass
@@ -780,6 +911,8 @@ def read_text_table(
 
     chans: list[ChannelData] = []
     skipped = []
+    by_name: dict[str, ChannelData] = {}
+    text_cols: list[int] = []
     for c in range(ncol):
         if c == lay.base_col - 1:
             continue
@@ -789,14 +922,49 @@ def read_text_table(
         v = pd.to_numeric(s, errors="coerce")
         if v.notna().sum() == 0:
             if s.notna().sum():
-                skipped.append(col_name(c))
+                text_cols.append(c)
             continue
-        chans.append(ChannelData(col_name(c), col_unit(c), v.to_numpy(dtype=float)))
+        cd = ChannelData(col_name(c), col_unit(c), v.to_numpy(dtype=float))
+        chans.append(cd)
+        by_name[_bare_name(cd.name)] = cd
+    # 이 프로그램이 저장한 '이름_text' 글자 열 → 짝인 숫자 열의 값→글자 표로 되살림
+    restored = []
+    for c in text_cols:
+        nm = _bare_name(col_name(c))
+        pair = by_name.get(nm[:-5]) if nm.lower().endswith("_text") else None
+        table = _text_table(pair.values, df.iloc[:, c].to_numpy(dtype=object)) if pair is not None else None
+        if table:
+            pair.texts = table
+            restored.append(pair.name)
+        else:
+            skipped.append(col_name(c))
+    if restored:
+        notes.append("글자 열을 값→글자 변환표로 되살린 상태 신호: " + ", ".join(restored))
     if skipped:
         notes.append("숫자가 아니어서 뺀 열: " + ", ".join(skipped))
     base_name = col_name(lay.base_col - 1) if lay.base_col else "time"
     _report(progress, 1.0, "완료")
     return GroupData(Path(path).stem, t, chans, notes + [f"기준: {base_name}"])
+
+
+def _bare_name(name: str) -> str:
+    """'이름 [단위]' → '이름'"""
+    return re.sub(r"\s*[\[(][^\[\]()]*[\])]\s*$", "", name.strip())
+
+
+def _text_table(values: np.ndarray, texts: np.ndarray) -> dict[int, str] | None:
+    """숫자 열과 글자 열에서 숫자 → 글자 표를 만듦. 정수가 아니거나 한 숫자에 글자가 여러 개면 None."""
+    table: dict[int, str] = {}
+    for v, t in zip(values, texts):
+        if not isinstance(t, str) or not t or not np.isfinite(v):
+            continue
+        if v != int(v):
+            return None
+        if table.setdefault(int(v), t) != t:
+            return None
+        if len(table) > 256:
+            return None
+    return table or None
 
 
 # ── TDMS ─────────────────────────────────────────────────────────────
@@ -917,6 +1085,24 @@ def read_tdms(
 # ── MF4 쓰기 ─────────────────────────────────────────────────────────
 
 
+def _make_signal(Signal, c: ChannelData, timestamps: np.ndarray):
+    if not c.texts:
+        return Signal(c.values, timestamps, name=c.name, unit=c.unit)
+    # 상태 신호: 원래 숫자(정수) + 값→글자 변환표(TABX). 빈 칸은 -1 (표에 없는 값)
+    vals = np.where(np.isfinite(c.values), c.values, -1).astype(np.int64)
+    lo, hi = vals.min(initial=0), vals.max(initial=0)
+    for dt in (np.int8, np.uint8, np.int16, np.uint16, np.int32):
+        if np.iinfo(dt).min <= lo and hi <= np.iinfo(dt).max:
+            vals = vals.astype(dt)
+            break
+    conv: dict = {}
+    for j, (k, t) in enumerate(sorted(c.texts.items())):
+        conv[f"val_{j}"] = k
+        conv[f"text_{j}"] = t.encode("utf-8")
+    conv["default"] = b""
+    return Signal(vals, timestamps, name=c.name, unit=c.unit, conversion=conv)
+
+
 def write_mf4(groups: Sequence[GroupData], out_path: str | Path, compress: bool = True, progress: Progress = None) -> Path:
     from asammdf import MDF, Signal
 
@@ -927,7 +1113,7 @@ def write_mf4(groups: Sequence[GroupData], out_path: str | Path, compress: bool 
         if not g.channels:
             continue
         _report(progress, 0.8 * gi / max(1, len(groups)), f"채널 그룹 추가: {g.name}")
-        sigs = [Signal(c.values, g.timestamps, name=c.name, unit=c.unit) for c in g.channels]
+        sigs = [_make_signal(Signal, c, g.timestamps) for c in g.channels]
         mdf.append(sigs, acq_name=g.name, comment=f"converted from {g.name}")
     _report(progress, 0.85, "저장 중")
     out = mdf.save(str(out_path), overwrite=True, compression=2 if compress else 0)

@@ -253,3 +253,85 @@ def test_value_at_cursor():
     assert core.value_at(t, np.array([0, 10, 20], dtype=np.int32), 1.5) == 10        # 정수: 직전 값
     assert core.value_at(t, np.array([0.0, 1.0, 2.0]), 3.0) is None
     assert core.fmt_value(3.0) == "3" and core.fmt_value(0.1234567) == "0.123457" and core.fmt_value(None) == "-"
+
+
+@pytest.fixture
+def enum_mf4(tmp_path):
+    """상태 신호(값→글자 표) + 범위 설명뿐인 카운터 + 일반 숫자."""
+    from asammdf import MDF, Signal
+
+    t = np.arange(0, 10, 0.01)
+    state = np.where(t < 3, 0, np.where(t < 7, 1, 3)).astype(np.uint8)
+    conv = {"val_0": 0, "text_0": b"Off", "val_1": 1, "text_1": b"On, active", "val_2": 2, "text_2": b"Not used",
+            "val_3": 3, "text_3": b"Error", "default": b""}
+    cnt = (np.arange(len(t)) % 256).astype(np.uint8)
+    cnt_conv = {"val_0": 0, "text_0": b"0x0~0xFF:AlvCntValue", "default": b""}
+    m = MDF()
+    m.append([Signal(state, t, name="sta", conversion=conv), Signal(cnt, t, name="alv", conversion=cnt_conv),
+              Signal(t * 2, t, name="spd", unit="rpm")])
+    p = tmp_path / "e.mf4"
+    m.save(p, overwrite=True)
+    m.close()
+    mdf = core.open_mdf(p)
+    yield mdf, core.scan_mdf(mdf, p)
+    mdf.close()
+
+
+def _csv_rows(path):
+    import csv
+
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        return list(csv.reader(f))
+
+
+def test_load_enum_channel(enum_mf4):
+    mdf, info = enum_mf4
+    by = {c.name: c for c in info.channels}
+    r = core.load_channel(mdf, by["sta"])
+    assert r.kind == "enum" and r.values.dtype.kind in "iu"
+    assert r.texts == {0: "Off", 1: "On, active", 3: "Error"}
+    segs = core.segments(r.t, r.values)
+    assert [v for *_x, v in segs] == [0, 1, 3]
+    assert segs[1][0] == pytest.approx(3.0) and segs[1][1] == pytest.approx(7.0)
+    # 범위 설명뿐인 표(카운터)는 숫자로
+    alv = core.load_channel(mdf, by["alv"])
+    assert alv.kind == "num" and alv.values.max() == 255
+    assert core.load_channel(mdf, by["spd"]).kind == "num"
+    # 커서: 상태 신호는 직전 값
+    assert core.value_at(r.t, r.values, 5.004) == 1
+
+
+def test_export_enum_number_and_text(enum_mf4, tmp_path):
+    mdf, info = enum_mf4
+    out = tmp_path / "e.csv"
+    res = core.export_csv(mdf, info.channels, out, core.CsvOptions(rate=1.0, header=core.HEADER_NAME))
+    assert not res.skipped
+    rows = _csv_rows(out)
+    assert rows[0] == ["time", "sta", "sta_text", "alv", "spd"]
+    by_t = {float(r[0]): r for r in rows[1:]}
+    assert by_t[1.0][1:3] == ["0", "Off"]
+    assert by_t[4.0][1:3] == ["1", "On, active"]  # 쉼표 든 글자는 따옴표로
+    assert by_t[8.0][1:3] == ["3", "Error"]
+    assert '"On, active"' in out.read_text(encoding="utf-8-sig")
+    # 글자 열 끄기
+    out2 = tmp_path / "e2.csv"
+    core.export_csv(mdf, info.channels, out2, core.CsvOptions(rate=1.0, header=core.HEADER_NAME, enum_text=False))
+    assert _csv_rows(out2)[0] == ["time", "sta", "alv", "spd"]
+
+
+def test_enum_csv_back_to_mf4_restores_table(enum_mf4, tmp_path):
+    mdf, info = enum_mf4
+    csv_p = tmp_path / "e.csv"
+    core.export_csv(mdf, info.channels, csv_p, core.CsvOptions(rate=0.5, delimiter=";", decimal=","))
+    fmt = core.detect_format(csv_p)
+    lay = core.detect_layout(core.read_head(csv_p, fmt, 30), fmt)
+    g = core.read_text_table(csv_p, fmt, lay)
+    sta = next(c for c in g.channels if c.name == "sta")
+    assert sta.texts == {0: "Off", 1: "On, active", 3: "Error"}
+    assert "sta_text" not in [c.name for c in g.channels]
+    out = core.write_mf4([g], tmp_path / "back.mf4")
+    m2 = core.open_mdf(out)
+    info2 = core.scan_mdf(m2, out)
+    r = core.load_channel(m2, next(c for c in info2.channels if c.name == "sta"))
+    assert r.kind == "enum" and r.texts[1] == "On, active"
+    m2.close()

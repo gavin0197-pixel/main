@@ -27,10 +27,14 @@ DIV_AUTO = "자동"
 HILITE = "#1f6fd1"
 CURSOR_COLOR = "#2c3e50"
 CURSOR_HINT = "그래프를 클릭하면 그 시각의 채널별 값이 여기에 나옵니다 (끌어서 이동)"
-CURSOR_COLS = 3  # 한 줄에 채널 몇 개
+CURSOR_COLS = 2  # 한 줄에 채널 몇 개 (상태 신호 글자가 길어 2개)
 PLOT_SPLIT = "Y축별로 위아래로 나누기"
 PLOT_OVERLAY = "한 그래프에 겹치기 (Y축 왼쪽·오른쪽)"
 AXIS_COLORS = ("#1f4e9c", "#b03a2e", "#1e7b34", "#7d3c98", "#b9770e")
+# 상태 신호 띠: 값마다 같은 색 (밝은 색이라 글자가 잘 보임)
+STATE_COLORS = ("#cfe3f7", "#ffd8a8", "#d3f0d0", "#f7c6c6", "#e3d5f2", "#fff2a8", "#d0eeee", "#f2d0e4",
+                "#dcdcdc", "#e8dcc8")
+STATE_KEY = "state"  # 그래프 높이 비율에서 상태 띠 칸의 키
 # 겹쳐 그리기에서 Y2~Y5 축 위치: (쪽, 그래프 가장자리에서 떨어진 정도)
 OVERLAY_SPINES = {2: ("right", 1.0), 3: ("left", -0.16), 4: ("right", 1.16), 5: ("left", -0.32)}
 
@@ -236,6 +240,7 @@ class MdfToCsvTab(ttk.Frame):
         self.canvas.mpl_connect("motion_notify_event", self._on_motion)
         self.canvas.mpl_connect("button_release_event", self._on_release)
         self.full: dict[str, tuple] = {}       # 커서 값 계산용 원본 데이터 (그래프는 축소본)
+        self.texts: dict[str, dict] = {}       # 상태 신호: 숫자 → 글자
         self.cursor_t: float | None = None
         self._cursor_artists: list = []
         self._cursor_drag = False
@@ -378,6 +383,9 @@ class MdfToCsvTab(ttk.Frame):
         ttk.Label(r3, text="소수점:").pack(side="left")
         self.dec_var = tk.StringVar(value=".")
         ttk.Combobox(r3, textvariable=self.dec_var, state="readonly", width=4, values=[".", ","]).pack(side="left", padx=2)
+        self.enum_text_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(r3, text="상태 신호는 글자 열도 추가 (이름_text)", variable=self.enum_text_var
+                        ).pack(side="left", padx=(12, 0))
         self.est_var = tk.StringVar()
         ttk.Label(r3, textvariable=self.est_var, foreground="#0a5").pack(side="left", padx=12)
 
@@ -418,6 +426,7 @@ class MdfToCsvTab(ttk.Frame):
             self.mdf, self.info = res
             self.cache.clear()
             self.full.clear()
+            self.texts.clear()
             self.cursor_t = None
             self.by_iid = {f"{c.group}:{c.index}": c for c in self.info.channels}
             self.extract = {k: False for k in self.by_iid}
@@ -491,7 +500,7 @@ class MdfToCsvTab(ttk.Frame):
         return (
             CHECK_ON if self.extract[iid] else CHECK_OFF,
             CHECK_ON if self.preview[iid] else CHECK_OFF,
-            f"Y{self.yaxis[iid]}" if self.preview[iid] and iid in self.yaxis else "",
+            ("상태" if iid in self.texts else f"Y{self.yaxis[iid]}") if self.preview[iid] and iid in self.yaxis else "",
             c.name, c.unit, c.group, f"{c.samples:,}", core.fmt_rate_interval(c.rate),
         )
 
@@ -508,8 +517,8 @@ class MdfToCsvTab(ttk.Frame):
         col = self.tree.identify_column(ev.x)
         if not iid or col not in ("#1", "#2", "#3"):
             return None
-        if col == "#3":  # Y축 칸: Y1 → Y2 → Y3 → Y1 (미리보기 중인 채널만)
-            if not self.preview[iid]:
+        if col == "#3":  # Y축 칸: Y1 → Y2 → Y3 → Y1 (미리보기 중인 채널만, 상태 신호는 상태 띠 고정)
+            if not self.preview[iid] or iid in self.texts:
                 return "break"
             self.yaxis[iid] = self.yaxis.get(iid, 1) % self.n_axes() + 1
             self._refresh_rows([iid])
@@ -759,17 +768,24 @@ class MdfToCsvTab(ttk.Frame):
                 for n, k in enumerate(need):
                     progress(n / len(need), f"미리보기 읽는 중: {self.by_iid[k].name}")
                     try:
-                        r = core.load_signal(self.mdf, self.by_iid[k])
+                        r = core.load_channel(self.mdf, self.by_iid[k])
                     except Exception as e:  # noqa: BLE001
                         out[k] = ("error", str(e))
                         continue
-                    if r is not None:
-                        self.full[k] = r
-                    out[k] = core.envelope(*r) if r is not None else ("error", "숫자 채널 아님")
+                    if r is None:
+                        out[k] = ("error", "값으로 그릴 수 없는 채널")
+                        continue
+                    self.full[k] = (r.t, r.values)
+                    if r.kind == "enum":
+                        self.texts[k] = r.texts or {}
+                        out[k] = ("enum", core.segments(r.t, r.values))
+                    else:
+                        out[k] = core.envelope(r.t, r.values)
             return out
 
         def done(out):
             self.cache.update(out)
+            self._refresh_rows([k for k in out if k in self.texts])
             self.pbar["value"] = 0
             self.status.set("")
             self._draw()
@@ -829,10 +845,11 @@ class MdfToCsvTab(ttk.Frame):
         # 두 그래프 높이의 합은 그대로, 경계 위치만 마우스를 따라감 (각 그래프 최소 10%)
         frac = min(0.9, max(0.1, (top - ev.y) / (top - bottom)))
         n_a, n_b = self._split_nos[i], self._split_nos[i + 1]
-        total = self.panel_ratio.get(n_a, 1.0) + self.panel_ratio.get(n_b, 1.0)
+        dr = getattr(self, "_default_ratio", {})
+        total = self.panel_ratio.get(n_a, dr.get(n_a, 1.0)) + self.panel_ratio.get(n_b, dr.get(n_b, 1.0))
         self.panel_ratio[n_a] = total * frac
         self.panel_ratio[n_b] = total * (1 - frac)
-        self._gs.set_height_ratios([self.panel_ratio.get(no, 1.0) for no in self._split_nos])
+        self._gs.set_height_ratios([self.panel_ratio.get(no, dr.get(no, 1.0)) for no in self._split_nos])
         for ax, spec in zip(self._split_axes, self._gs):
             ax.set_subplotspec(spec)
         self.fig.tight_layout()
@@ -877,13 +894,20 @@ class MdfToCsvTab(ttk.Frame):
             self._cursor_artists.append(ax.axvline(t, color="#222", lw=0.9, ls="--", zorder=5))
         vals = self.cursor_values()
         for (k, ax, color), (_n, v, _u) in zip(self._plotted, vals):
-            if v is not None:
+            if v is not None and k not in self.texts:
                 (m,) = ax.plot([t], [v], "o", ms=5, color=color, mec="white", mew=0.8, zorder=6)
                 self._cursor_artists.append(m)
         self.cursor_var.set(f"t = {t:.6g} s")
         self._build_cursor_cells(self._plotted)
         for (k, _ax, _c), (_n, v, u) in zip(self._plotted, vals):
-            self._cursor_cells[k].set(f"{core.fmt_value(v)} {u}".rstrip() if v is not None else "- (데이터 없음)")
+            if v is None:
+                text = "- (데이터 없음)"
+            elif k in self.texts:
+                label = self.texts[k].get(int(v), "")
+                text = f"{int(v)} ({label})" if label else f"{int(v)}"
+            else:
+                text = f"{core.fmt_value(v)} {u}".rstrip()
+            self._cursor_cells[k].set(text)
         self.canvas.draw_idle()
 
     def _build_cursor_cells(self, plotted) -> None:
@@ -943,15 +967,37 @@ class MdfToCsvTab(ttk.Frame):
         for k in keys:
             if k not in self.yaxis:
                 self._assign_axes([k])
+        # 상태 신호(값→글자)는 Y축 그룹과 따로 맨 아래 상태 띠에
+        state_keys = [k for k in keys if isinstance(self.cache.get(k), tuple) and isinstance(self.cache[k][0], str)
+                      and self.cache[k][0] == "enum"]
+        num_keys = [k for k in keys if k not in state_keys]
         groups: dict[int, list[str]] = {}
-        for k in keys:
+        for k in num_keys:
             groups.setdefault(self.yaxis[k], []).append(k)
         nos = sorted(groups)
-        overlay = self.plot_mode.get() == PLOT_OVERLAY or len(nos) == 1
+        overlay = self.plot_mode.get() == PLOT_OVERLAY or len(nos) <= 1
 
-        # 축 만들기
-        if overlay:
-            host = self.fig.add_subplot(111)
+        # 칸 나누기: [숫자 그래프(겹치기면 1칸, 나누기면 Y축마다)] + [상태 띠]
+        rows = ([nos[0]] if overlay else list(nos)) if nos else []
+        if state_keys:
+            rows.append(STATE_KEY)
+        default_ratio = {STATE_KEY: min(1.6, 0.3 + 0.25 * len(state_keys)) if nos else 1.0}
+        gs = GridSpec(len(rows), 1, figure=self.fig,
+                      height_ratios=[self.panel_ratio.get(r, default_ratio.get(r, 1.0)) for r in rows])
+        self._gs = gs
+        self._default_ratio = default_ratio
+        row_axes = []
+        first = None
+        for i, _r in enumerate(rows):
+            ax = self.fig.add_subplot(gs[i], sharex=first)
+            first = first or ax
+            row_axes.append(ax)
+        state_ax = row_axes[-1] if state_keys else None
+
+        if not nos:
+            x_axes = []
+        elif overlay:
+            host = row_axes[0]
             self._axes_by_no[nos[0]] = host
             for n, no in enumerate(nos[1:], start=2):
                 tw = host.twinx()
@@ -965,15 +1011,11 @@ class MdfToCsvTab(ttk.Frame):
                 self._axes_by_no[no] = tw
             x_axes = [host]
         else:
-            gs = GridSpec(len(nos), 1, figure=self.fig,
-                          height_ratios=[self.panel_ratio.get(no, 1.0) for no in nos])
-            first = None
-            for i, no in enumerate(nos):
-                ax = self.fig.add_subplot(gs[i], sharex=first)
-                first = first or ax
+            for no, ax in zip(nos, row_axes):
                 self._axes_by_no[no] = ax
             x_axes = list(self._axes_by_no.values())
-            self._gs = gs
+        if state_ax is not None:
+            x_axes = x_axes + [state_ax]
 
         errs = []
         handles = []
@@ -1013,31 +1055,92 @@ class MdfToCsvTab(ttk.Frame):
                 ax.legend(fontsize=7, loc="upper right")
                 ax.grid(True, alpha=0.3)
 
+        if state_ax is not None:
+            for k in state_keys:
+                self._plotted.append((k, state_ax, "#444444"))
+            self._draw_states(state_ax, state_keys)
+
         rng = self._shade_range(keys)
         if rng:
             for ax in x_axes:
-                ax.axvspan(rng[0], rng[1], color="#ffcc00", alpha=0.18, lw=0)
-        if overlay:
+                ax.axvspan(rng[0], rng[1], color="#ffcc00", alpha=0.18, lw=0, zorder=0)
+        if nos and overlay:
             host = self._axes_by_no[nos[0]]
             host.grid(True, alpha=0.3)
             # 범례는 맨 위 축에 (다른 축의 선이 범례를 가리지 않게)
             self._axes_by_no[nos[-1]].legend(handles=handles, fontsize=7, loc="upper right", framealpha=0.9)
-            host.set_xlabel("시간 [s]")
-        else:
-            axes = [self._axes_by_no[no] for no in nos]
-            for ax in axes[:-1]:
-                ax.tick_params(labelbottom=False)
-            axes[-1].set_xlabel("시간 [s]")
+        for ax in row_axes[:-1]:
+            ax.tick_params(labelbottom=False)
+        row_axes[-1].set_xlabel("시간 [s]")
         self.fig.tight_layout()
-        if overlay:
-            self._split_axes, self._split_nos = [], []
+        if len(rows) > 1:
+            self._split_axes, self._split_nos = row_axes, rows
         else:
-            self._split_axes = [self._axes_by_no[no] for no in nos]
-            self._split_nos = list(nos)
+            self._split_axes, self._split_nos = [], []
         self._x_axes = x_axes
-        self.plot_msg.set(("그릴 수 없음: " + "; ".join(errs)) if errs else
-                          f"{len(keys)}개 채널, Y축 {len(nos)}개 (노란 영역 = 저장 구간)")
+        msg = f"{len(keys)}개 채널, Y축 {len(nos)}개"
+        if state_keys:
+            msg += f", 상태 신호 {len(state_keys)}개"
+        self.plot_msg.set(("그릴 수 없음: " + "; ".join(errs)) if errs else msg + " (노란 영역 = 저장 구간)")
         self._draw_cursor()
+
+    def _draw_states(self, ax, keys) -> None:
+        """상태 신호마다 가로 띠 한 줄: 구간을 값별 색으로 칠하고, 보이는 폭이 넉넉한 구간에 상태 글자."""
+        self._state_lanes = []
+        for row, k in enumerate(keys):
+            segs = self.cache[k][1]
+            by_val: dict[int, list] = {}
+            for a, b, v in segs:
+                by_val.setdefault(v, []).append((a, max(b - a, 0.0)))
+            order = sorted(self.texts.get(k, {}) or by_val)
+            for v, spans in by_val.items():
+                ci = order.index(v) if v in order else len(order) + abs(v)
+                ax.broken_barh(spans, (row - 0.36, 0.72), facecolors=STATE_COLORS[ci % len(STATE_COLORS)],
+                               edgecolors="#666", linewidth=0.5, zorder=2)
+            self._state_lanes.append((row, k, segs))
+        ax.set_ylim(len(keys) - 0.5, -0.5)  # 첫 채널이 위
+        ax.set_yticks(range(len(keys)))
+        ax.set_yticklabels([self.by_iid[k].name for k in keys], fontsize=7)
+        ax.tick_params(axis="y", length=0)
+        ax.grid(True, axis="x", alpha=0.3)
+        if not self._axes_by_no and keys:  # 상태 신호만 있을 때 x 범위
+            lo = min(s[0][0] for _r, _k, s in self._state_lanes if s) if any(s for *_x, s in self._state_lanes) else 0
+            hi = max(s[-1][1] for _r, _k, s in self._state_lanes if s) if any(s for *_x, s in self._state_lanes) else 1
+            ax.set_xlim(lo, hi if hi > lo else lo + 1)
+        self._state_ax = ax
+        self._state_texts = []
+        self._label_states(ax)
+        ax.callbacks.connect("xlim_changed", self._label_states)
+
+    def _label_states(self, ax) -> None:
+        """확대/이동할 때마다 보이는 구간의 글자를 다시 붙임 (좁은 구간은 생략, 줄마다 최대 150개)."""
+        if ax is not getattr(self, "_state_ax", None):
+            return
+        for t in self._state_texts:
+            try:
+                t.remove()
+            except (ValueError, NotImplementedError):
+                pass
+        self._state_texts = []
+        x0, x1 = ax.get_xlim()
+        width = max(x1 - x0, 1e-12)
+        px = max(ax.get_window_extent().width, 1.0)
+        for row, k, segs in self._state_lanes:
+            texts = self.texts.get(k, {})
+            n = 0
+            for a, b, v in segs:
+                if b < x0 or a > x1:
+                    continue
+                vis_a, vis_b = max(a, x0), min(b, x1)
+                label = texts.get(v, str(v))
+                # 글자 폭(대략 글자당 6 px)보다 구간이 넓을 때만
+                if (vis_b - vis_a) / width * px < len(label) * 6 + 8:
+                    continue
+                self._state_texts.append(ax.text((vis_a + vis_b) / 2, row, label, ha="center", va="center",
+                                                 fontsize=7, clip_on=True, zorder=3))
+                n += 1
+                if n >= 150:
+                    break
 
     def _shade_range(self, preview_keys) -> tuple[float, float] | None:
         """추출(저장) 구간 — 전체가 아니면 노랗게 표시."""
@@ -1091,7 +1194,8 @@ class MdfToCsvTab(ttk.Frame):
             return
         opt = core.CsvOptions(t_start=t0, t_end=t1, rate=rate, time_from_zero=self.tmode_var.get() == "zero",
                               time_offset=toff, trim_common=self.trim_var.get(),
-                              header=header, delimiter=delim, decimal=dec)
+                              header=header, delimiter=delim, decimal=dec,
+                              enum_text=self.enum_text_var.get())
         self.export_btn.state(["disabled"])
 
         def job(progress):
